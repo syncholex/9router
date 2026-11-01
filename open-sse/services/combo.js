@@ -463,13 +463,41 @@ export async function handleComboChat({
     }
   }
   
+const COMBO_STORM_COOLDOWN_MS = 90 * 1000;
+const comboModelCooldownUntil = new Map(); // `${comboName}::${modelStr}` -> epoch ms
+
+function isComboModelCooling(comboName, modelStr) {
+  const key = `${comboName || "*"}::${modelStr}`;
+  const until = comboModelCooldownUntil.get(key);
+  if (!until) return false;
+  if (until <= Date.now()) {
+    comboModelCooldownUntil.delete(key);
+    return false;
+  }
+  return true;
+}
+
+function markComboModelCooldown(comboName, modelStr, ms = COMBO_STORM_COOLDOWN_MS) {
+  comboModelCooldownUntil.set(`${comboName || "*"}::${modelStr}`, Date.now() + ms);
+}
+
   let lastError = null;
   let earliestRetryAfter = null;
   let lastStatus = null;
   let requestScopedResult = null;
 
+  // 429 storm cooldown: skip members whose quota just stormed out - unless
+  // every member is cooling, in which case walk them all anyway (a slow
+  // attempt beats no attempt when nothing else is available).
+  const coolingCount = rotatedModels.filter((m) => isComboModelCooling(comboName, m)).length;
+  const skipCooling = coolingCount > 0 && coolingCount < rotatedModels.length;
+
   for (let i = 0; i < rotatedModels.length; i++) {
     const modelStr = rotatedModels[i];
+    if (skipCooling && isComboModelCooling(comboName, modelStr)) {
+      log.info("COMBO", `Skipping ${modelStr} (429 storm cooldown)`);
+      continue;
+    }
     log.info("COMBO", `Trying model ${i + 1}/${rotatedModels.length}: ${modelStr}`);
 
     try {
@@ -607,6 +635,9 @@ export async function handleComboChat({
         log.info("COMBO", `Model ${modelStr} transient ${result.status}, waiting ${cooldownMs}ms before next`);
         await new Promise(r => setTimeout(r, cooldownMs));
       }
+
+      // Quota-blocked member: remember the storm so upcoming requests skip it.
+      if (result.status === 429) markComboModelCooldown(comboName, modelStr);
 
       // Fallback to next model
       lastError = errorText || String(result.status);
