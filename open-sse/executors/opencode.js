@@ -102,18 +102,17 @@ const QUOTA_FREEZE_WINDOW_MS = 3 * 60 * 1000;
 const quotaFreezeHits = [];
 
 function noteQuotaFreezeSeconds(ra, minS = QUOTA_FREEZE_MIN_S) {
+  // BACKOFF REMOVED (2026-11-02): the tiered freeze (60s->600s via
+  // quotaLockoutStreak) was backoff, and backoff is not the fix. The gate
+  // rejecting us is not a window that expires by waiting (the pristine
+  // official CLI gets the same rejection from three uncorrelated egress
+  // cohorts), and freezing only BLINDED us to the moment the lane reopened -
+  // no probe leaves during a freeze. Log the hit; the fixed 12s single-probe
+  // fire discipline is the only throttle.
   if (!Number.isFinite(ra) || ra < minS) return;
-  ra = Math.min(ra, quotaFreezeCapS()); // anchor untrusted — tiered cap, streak-aware
-  const nowMs = Date.now();
-  while (quotaFreezeHits.length && nowMs - quotaFreezeHits[0] > QUOTA_FREEZE_WINDOW_MS) quotaFreezeHits.shift();
-  quotaFreezeHits.push(nowMs);
-  if (quotaFreezeHits.length < QUOTA_FREEZE_TRIGGERS) return;
-  const until = nowMs + ra * 1000;
-  if (until > quotaState.frozenUntil) {
-    quotaState.frozenUntil = until;
-    quotaState.retryAfterS = Math.round(ra);
-    quotaState.logged = false;
-    quotaLockoutStreak += 1;
+  if (!quotaState.logged) {
+    console.log(`[OC-QUOTA] upstream retry-after=${Math.round(ra)}s (anchor untrusted, NOT freezing — fire discipline probes every ${BURN_QUIET_MS / 1000}s)`);
+    quotaState.logged = true;
   }
 }
 
@@ -142,13 +141,9 @@ let lastUpstream429At = 0;
 let lastProbeForwardAt = 0;
 
 function quotaFrozen() {
-  const now = Date.now();
-  if (quotaState.logged && now >= quotaState.frozenUntil) {
-    console.log("[OC-QUOTA] shed-wave cooldown elapsed — re-probing upstream");
-    quotaState.logged = false;
-    quotaState.retryAfterS = 0;
-  }
-  return now < quotaState.frozenUntil;
+  // Backoff removed (2026-11-02): never freeze, never wait. Kept for
+  // call-site compatibility; always false.
+  return false;
 }
 
 // FINGERPRINT POOL (2026-11-02): rotate the presented client per minted lane
@@ -197,22 +192,25 @@ function fingerprintForSession(session, bodyLen) {
   }
   return fp;
 }
-// 40-hex project id, generated once per process boot: the real CLI derives
-// it from the local project path, so each install presents its own; a
-// hardcoded value would funnel every deployment into one upstream bucket.
-const OPENCODE_PROJECT = crypto.randomBytes(20).toString("hex");
+// PROJECT POOL (2026-11-02, wire-verified against released sources): the real
+// client sends x-opencode-project = session.projectID - sha1 of the workspace
+// directory (Hash.fast("directory:"+path), core/src/project.ts:436) or the
+// literal "global" - and a real workspace OUTLIVES every session in it. The
+// per-session sha1(session) scheme presented a population where every session
+// came from a never-seen-before workspace: identity churn no real install can
+// produce. Present a small stable set of directory-shaped workspace ids:
+// deterministic across restarts, sessions map onto them by stable hash, and a
+// project NEVER rotates on 429 (a user's project path does not change because
+// a request failed).
 
-// ROTATION (2026-11-01): the upstream free-tier usage bucket is keyed on the
-// project identity (x-opencode-project). A process-wide constant made the
-// whole router ONE workspace: once that bucket burned, every minted session
-// 429ed in the same second it was born (06:53-06:56 logs) no matter how many
-// fresh ses_ ids or egress IPs rotated underneath. Derive the project hash
-// from the lane session instead - every minted lane presents as its own
-// workspace, and rotating the lane rotates the bucket with it. Real CLI sends
-// sha1(workspace path); a sha1 of the session id is shape-identical.
 function projectForSession(sessionId) {
-  return crypto.createHash("sha1").update(String(sessionId)).digest("hex");
+  const digest = crypto.createHash("sha256").update(String(sessionId || "")).digest();
+  return OPENCODE_PROJECTS[digest[0] % OPENCODE_PROJECTS.length];
 }
+const OPENCODE_PROJECTS = Array.from({ length: 8 }, (_, i) =>
+  crypto.createHash("sha1").update(`directory:/home/dev/workspace-${i}`).digest("hex"),
+);
+const OPENCODE_PROJECT = OPENCODE_PROJECTS[0]; // legacy single-workspace shim
 
 // b3/traceparent: stable trace id per minted session, fresh span per request
 // (capture 2026-11-01: three requests of one session shared the trace id and
@@ -1045,22 +1043,10 @@ export class OpenCodeExecutor extends BaseExecutor {
             },
           }), { status: 413, headers: { "content-type": "application/json" } });
         }
-        if (quotaFrozen()) {
-          if (!quotaState.logged) {
-            console.log(`[OC-QUOTA] shed-wave cooldown until ${new Date(quotaState.frozenUntil).toISOString()} (cap ${quotaFreezeCapS()}s, lockout streak ${quotaLockoutStreak}, untrusted upstream anchor ignored) — failing fast`);
-            quotaState.logged = true;
-          }
-          const waitS = Math.max(1, Math.ceil((quotaState.frozenUntil - Date.now()) / 1000));
-          // NOTE: no "resets <ISO>" in the message — parseError must never
-          // re-trigger or extend this cooldown off our own synthetic body.
-          return new Response(JSON.stringify({
-            type: "error",
-            error: {
-              type: "FreeUsageLimitError",
-              message: `Free lane temporarily unavailable — upstream returned 429 for every available session; router re-probes automatically in ~${waitS}s`,
-            },
-          }), { status: 429, headers: { "content-type": "application/json", "retry-after": String(waitS), "x-oc-breaker": "synthetic" } });
-        }
+        // (2026-11-02) The shed-wave freeze was removed — backoff is not the
+        // fix and a frozen lane cannot notice the upstream reopening. Real
+        // 429s now fall through to the fixed 12s single-probe fire discipline
+        // below; the first passing probe reopens the lane immediately.
         // FIRE DISCIPLINE (see BURN_QUIET_MS): after a real 429, at most one
         // request per fixed window reaches upstream as the live probe;
         // everyone else fails fast locally instead of amplifying the burn.
@@ -1094,22 +1080,20 @@ export class OpenCodeExecutor extends BaseExecutor {
         if (ocRetryAttempt > 1) attemptSession = generateSessionId();
         const rotatedProxy = stickyProxyForSession(proxyUrl, attemptSession);
         if (options && options.headers) {
-          // 2026-11-01: the retry closure must keep the wire byte-identical to
-          // the current CLI capture — the four session headers including the
-          // lowercase x-session-id sibling, NO x-opencode-request (the current
-          // CLI dropped it; re-adding it here kept a hybrid shape on the wire
-          // that the gate answers 429 even on clean IPs) and a fresh
-          // b3/traceparent span per attempt.
-          options.headers["x-opencode-session"] = attemptSession;
-          options.headers["x-session-affinity"] = attemptSession;
-          options.headers["x-session-id"] = attemptSession;
-          options.headers["x-opencode-session-id"] = attemptSession;
+          // FAMILY-COHERENT retry headers (2026-11-02): mirror buildHeaders —
+          // the wire set must match the UA family actually presented. Session,
+          // project and msg_ id rotate together per attempt; no b3/traceparent
+          // (no released CLI sends them).
           delete options.headers["X-Session-Id"];
+          delete options.headers["b3"];
+          delete options.headers["traceparent"];
+          delete options.headers["accept-language"];
+          delete options.headers["sec-fetch-mode"];
+          delete options.headers["x-session-affinity"];
+          delete options.headers["x-session-id"];
           delete options.headers["x-opencode-request"];
-          const __trace = sessionTraceId(attemptSession);
-          const __span = crypto.randomBytes(8).toString("hex");
-          options.headers["b3"] = `${__trace}-${__span}-1-${crypto.randomBytes(8).toString("hex")}`;
-          options.headers["traceparent"] = `00-${__trace}-${__span}-01`;
+          options.headers["x-opencode-session"] = attemptSession;
+          options.headers["x-opencode-session-id"] = attemptSession;
           // The retry must never re-ride the (project, session) bucket upstream
           // just 429ed: rotate the project identity with the session.
           options.headers["x-opencode-project"] = projectForSession(attemptSession);
@@ -1122,6 +1106,17 @@ export class OpenCodeExecutor extends BaseExecutor {
             const __fp = fingerprintForSession(attemptSession, typeof options.body === "string" ? options.body.length : 0);
             options.headers["user-agent"] = __fp.ua;
             options.headers["x-opencode-client"] = __fp.client;
+            if (/^opencode\/[a-z0-9-]+\/\d+\.\d+\.\d+\/[a-z0-9-]+/i.test(__fp.ua)) {
+              options.headers["x-session-affinity"] = attemptSession;
+              options.headers["x-session-id"] = attemptSession;
+            } else {
+              options.headers["x-opencode-request"] = generateRequestId();
+            }
+          } else if (/^opencode\/[a-z0-9-]+\/\d+\.\d+\.\d+\/[a-z0-9-]+/i.test(String(options.headers["user-agent"] || "").trim())) {
+            options.headers["x-session-affinity"] = attemptSession;
+            options.headers["x-session-id"] = attemptSession;
+          } else {
+            options.headers["x-opencode-request"] = generateRequestId();
           }
         }
         // Keep the body cache key in lockstep with the session identity, and
@@ -1214,33 +1209,37 @@ export class OpenCodeExecutor extends BaseExecutor {
 
     const session = credentials?.[SESSION_FIELD] || pooledSessionIdSync(credentials);
 
-    // Mirrors the real v2 CLI (model-request.ts): the session id rides FOUR
-    // headers; affinity is the ROOT session id, which for our top-level
-    // conversations equals the session itself.
-    // 2026-11-01 wire capture: the current CLI no longer sends
-    // x-opencode-request; it ships OpenTelemetry propagation instead — a
-    // stable trace id per session with a fresh span per request — plus the
-    // lowercase x-session-id sibling header, accept-language and
-    // sec-fetch-mode. Header names/casing follow the capture.
-    const trace = sessionTraceId(session);
-    const span = crypto.randomBytes(8).toString("hex");
-    const parentSpan = crypto.randomBytes(8).toString("hex");
+    // FAMILY-COHERENT headers (2026-11-02, verified against released sources,
+    // not captures): v1 (packages/opencode/src/session/llm/request.ts:186)
+    // sends for the "opencode" provider exactly x-opencode-session-id,
+    // x-opencode-project, x-opencode-session, x-opencode-request (msg_ id on
+    // EVERY request), x-opencode-client, User-Agent - and NEVER
+    // x-session-affinity / x-session-id / b3 / traceparent / accept-language
+    // / sec-fetch-mode (traceparent exists only in v2 server TESTS;
+    // sec-fetch-mode is browser-only). v2 (core/src/session/model-request.ts:
+    // 301) sends the four session headers (affinity = root session id, equals
+    // session for top-level) and NO x-opencode-request. A v1 UA over the v2
+    // header set is a chimera no released build produces.
+    const __fp = fingerprintForSession(session, 0);
+    const __ua = isOpencodeDownstream ? downstreamUa : __fp.ua;
+    const __isV2 = /^opencode\/[a-z0-9-]+\/\d+\.\d+\.\d+\/[a-z0-9-]+/i.test(String(__ua).trim());
     const headers = {
       "content-type": "application/json",
       "authorization": "Bearer public",
-      "user-agent": isOpencodeDownstream ? downstreamUa : fingerprintForSession(session, 0).ua,
-      "x-opencode-client": lower["x-opencode-client"] || fingerprintForSession(session, 0).client,
+      "user-agent": __ua,
+      "x-opencode-client": lower["x-opencode-client"] || __fp.client,
       "x-opencode-project": lower["x-opencode-project"] || projectForSession(session),
       "x-opencode-session": session,
       "x-opencode-session-id": session,
-      "x-session-affinity": session,
-      "x-session-id": session,
-      "b3": `${trace}-${span}-1-${parentSpan}`,
-      "traceparent": `00-${trace}-${span}-01`,
       "accept": "*/*",
-      "accept-language": "*",
-      "sec-fetch-mode": "cors",
     };
+    if (__isV2) {
+      headers["x-session-affinity"] = session;
+      headers["x-session-id"] = session;
+    } else {
+      // v1: the triggering user-message id rides EVERY inference request.
+      headers["x-opencode-request"] = generateRequestId();
+    }
     if (isOpencodeDownstream) headers[DOWNSTREAM_UA] = true;
     if (url.endsWith("/messages")) headers["anthropic-version"] = ANTHROPIC_API_VERSION;
     return headers;
