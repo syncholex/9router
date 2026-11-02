@@ -137,6 +137,10 @@ function noteQuotaRetryAfter(response) {
 // request through as the live probe; the first passing probe reopens the
 // lane instantly. Fixed 12s — no growth, no upstream anchors.
 const BURN_QUIET_MS = 12 * 1000;
+// 2026-11-02 quietfix: holds instead of fabricated 429s.
+const OC_WEAR_HORIZON_MS = 60 * 1000; // after window expiry, pace the held backlog until this horizon passes
+const OC_PROBE_STAGGER_MS = 1500;     // min spacing between forwards while draining inside the wear horizon
+const OC_HOLD_CAP_MS = 12 * 1000;     // max local hold before an honest local error reaches the client
 let lastUpstream429At = 0;
 let lastProbeForwardAt = 0;
 
@@ -172,7 +176,12 @@ function fingerprintForSession(session, bodyLen) {
   let fp = sessionFingerprints.get(session);
   if (!fp) {
     const big = Number(bodyLen) >= BIG_BODY_BYTES;
-    const pool = big ? OPENCODE_FINGERPRINTS.filter((f) => f.bigSafe) : OPENCODE_FINGERPRINTS;
+    // 2026-11-02 captures: 1.19.5 only proven to ~224KB and sheds at harness
+    // sizes (300-400KB real 429s); stable/2.2.x is proven to 600KB. Big
+    // bodies therefore draw ONLY the stable builds.
+    const pool = big
+      ? OPENCODE_FINGERPRINTS.filter((f) => f.bigSafe && f.ua.startsWith("opencode/stable/"))
+      : OPENCODE_FINGERPRINTS;
     fp = pool[fpCursor % pool.length];
     fpCursor = (fpCursor + 1) % pool.length;
     sessionFingerprints.set(session, fp);
@@ -181,10 +190,10 @@ function fingerprintForSession(session, bodyLen) {
       const oldest = sessionFingerprints.keys().next().value;
       sessionFingerprints.delete(oldest);
     }
-  } else if (!fp.bigSafe && Number(bodyLen) >= BIG_BODY_BYTES) {
+  } else if ((!fp.bigSafe || !fp.ua.startsWith("opencode/stable/")) && Number(bodyLen) >= BIG_BODY_BYTES) {
     // Lane's fingerprint is one upstream sheds for large payloads: swap the
-    // lane to a big-safe one (upstream reads UA per request).
-    const pool = OPENCODE_FINGERPRINTS.filter((f) => f.bigSafe);
+    // lane to a big-safe stable one (upstream reads UA per request).
+    const pool = OPENCODE_FINGERPRINTS.filter((f) => f.bigSafe && f.ua.startsWith("opencode/stable/"));
     fp = pool[fpCursor % pool.length];
     fpCursor = (fpCursor + 1) % pool.length;
     sessionFingerprints.set(session, fp);
@@ -1022,6 +1031,14 @@ export class OpenCodeExecutor extends BaseExecutor {
   // request still goes out on native fetch instead of erroring here.
   async execute(args) {
     const credentials = await this.prepareRequestCredentials(args);
+    // Serialized body size for mint-time fingerprint selection: buildHeaders
+    // runs before the wire body string exists, so the JSON length here (within
+    // a few KB of the final wire size after fingerprint stamping) decides the
+    // big-body pool instead of the old hardcoded 0.
+    try {
+      const __b = args && args.body;
+      credentials.__bodyLen = typeof __b === "string" ? __b.length : (__b ? JSON.stringify(__b).length : 0);
+    } catch { credentials.__bodyLen = 0; }
     let ocRetryAttempt = 0; // per-request attempt counter — directFetch rotates the session on retries
     return super.execute({
       ...args,
@@ -1048,24 +1065,38 @@ export class OpenCodeExecutor extends BaseExecutor {
         // 429s now fall through to the fixed 12s single-probe fire discipline
         // below; the first passing probe reopens the lane immediately.
         // FIRE DISCIPLINE (see BURN_QUIET_MS): after a real 429, at most one
-        // request per fixed window reaches upstream as the live probe;
-        // everyone else fails fast locally instead of amplifying the burn.
+        // request per fixed window reaches upstream as the live probe.
+        // Requests arriving while the gate is closed are HELD here (bounded)
+        // and forwarded when their slot opens — the client just sees added
+        // latency, never a fabricated upstream 429. Only when the hold cap
+        // expires (sustained wear) does the client get an honest LOCAL error
+        // (type local_pacing), never a fake FreeUsageLimitError.
         {
-          const __now = Date.now();
-          const __since429 = __now - lastUpstream429At;
-          if (__since429 < BURN_QUIET_MS) {
-            if (__now - lastProbeForwardAt < BURN_QUIET_MS) {
-              const waitS = Math.max(1, Math.ceil((BURN_QUIET_MS - __since429) / 1000));
+          const __holdStart = Date.now();
+          let __held = false;
+          for (;;) {
+            const __now = Date.now();
+            const __since429 = __now - lastUpstream429At;
+            const __sinceFwd = __now - lastProbeForwardAt;
+            if (__since429 >= OC_WEAR_HORIZON_MS) break; // no recent wear: free flow
+            if (__since429 >= BURN_QUIET_MS && __sinceFwd >= OC_PROBE_STAGGER_MS) break; // window expired: paced drain
+            if (__sinceFwd >= BURN_QUIET_MS) break; // active window: this is the probe slot
+            if (__now - __holdStart >= OC_HOLD_CAP_MS || (options.signal && options.signal.aborted)) {
+              console.log(`[OC-FIRE] hold cap after ${Date.now() - __holdStart}ms -> honest local_pacing 429`);
+              const waitS = Math.max(1, Math.ceil((BURN_QUIET_MS - (Date.now() - lastUpstream429At)) / 1000));
               return new Response(JSON.stringify({
                 type: "error",
                 error: {
-                  type: "FreeUsageLimitError",
-                  message: `Free lane is in a short post-429 quiet window — holding upstream fire (~${waitS}s) so the burn is not amplified`,
+                  type: "local_pacing",
+                  message: `Router held this request ${Math.round((Date.now() - __holdStart) / 100) / 10}s waiting for the free lane to reopen after an upstream 429. This is a router-side hold, not an upstream quota error — retry shortly.`,
                 },
               }), { status: 429, headers: { "content-type": "application/json", "retry-after": String(waitS), "x-oc-breaker": "quiet" } });
             }
-            lastProbeForwardAt = __now;
+            __held = true;
+            await new Promise((r) => setTimeout(r, 200));
           }
+          if (__held) console.log(`[OC-FIRE] held ${Date.now() - __holdStart}ms, forwarding`);
+          lastProbeForwardAt = Date.now();
         }
         // ROTATION (2026-11-01) + COHERENCE (2026-11-02): attempt #1 rides the
         // pooled lane session chosen by prepareRequestCredentials; every RETRY
@@ -1170,12 +1201,20 @@ export class OpenCodeExecutor extends BaseExecutor {
           // Daily-cap detection first: a long retry-after freezes the lane
           // globally (see quotaState) so nothing else hits upstream today.
           noteQuotaRetryAfter(response);
-          if (response.status === 200) quotaLockoutStreak = 0;
           // Poison the pooled lane that served this request so the very next
           // request rotates to a fresh identity instead of re-riding it
           // (in-request retries already rotated inside directFetch above).
           markSessionLimited(attemptSession);
           if (attemptConvKey) markOpencodeConversationBurned(attemptConvKey);
+        } else if (response && response.status < 500) {
+          // A real non-429 verdict (200/400/403...) proves the lane forwards
+          // right now: close the quiet window immediately so held and parallel
+          // requests flow instead of waiting out the remaining seconds.
+          if (lastUpstream429At) {
+            lastUpstream429At = 0;
+            console.log(`[OC-FIRE] upstream ${response.status} -> quiet window cleared`);
+          }
+          quotaLockoutStreak = 0;
         }
         try {
           if (response) Object.defineProperty(response, SESSION_USED_PROP, { value: attemptSession, configurable: true });
@@ -1220,14 +1259,25 @@ export class OpenCodeExecutor extends BaseExecutor {
     // 301) sends the four session headers (affinity = root session id, equals
     // session for top-level) and NO x-opencode-request. A v1 UA over the v2
     // header set is a chimera no released build produces.
-    const __fp = fingerprintForSession(session, 0);
-    const __ua = isOpencodeDownstream ? downstreamUa : __fp.ua;
+    const __bodyLen = Number(credentials?.__bodyLen || 0);
+    const __fp = fingerprintForSession(session, __bodyLen);
+    let __ua = isOpencodeDownstream ? downstreamUa : __fp.ua;
+    // Harness payloads are far larger than any real CLI sends (it compacts);
+    // upstream sheds non-stable UAs at those sizes, so a big body always
+    // presents the proven big-safe stable build — even overriding a real
+    // downstream opencode CLI UA.
+    let __forcedStable = false;
+    if (__bodyLen >= BIG_BODY_BYTES && !String(__ua).startsWith("opencode/stable/")) {
+      __ua = "opencode/stable/2.2.5/cli";
+      __forcedStable = true;
+      console.log(`[OC-FP] big body ${Math.round(__bodyLen / 1024)}KB -> forced stable UA${isOpencodeDownstream ? " (downstream override)" : ""}`);
+    }
     const __isV2 = /^opencode\/[a-z0-9-]+\/\d+\.\d+\.\d+\/[a-z0-9-]+/i.test(String(__ua).trim());
     const headers = {
       "content-type": "application/json",
       "authorization": "Bearer public",
       "user-agent": __ua,
-      "x-opencode-client": lower["x-opencode-client"] || __fp.client,
+      "x-opencode-client": __forcedStable ? "cli" : (lower["x-opencode-client"] || __fp.client),
       "x-opencode-project": lower["x-opencode-project"] || projectForSession(session),
       "x-opencode-session": session,
       "x-opencode-session-id": session,
