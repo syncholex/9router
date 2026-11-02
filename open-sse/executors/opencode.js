@@ -128,6 +128,19 @@ function noteQuotaRetryAfter(response) {
   } catch { }
 }
 
+// FIRE DISCIPLINE (2026-11-02): a real upstream 429 marks the shared
+// free-lane bucket, not one model or one session. The combo layer then
+// walked the remaining members with the SAME payload within seconds (router
+// log 01:01:44-48: four upstream hits of one 1.1MB body in 4s; 3519 x 429 in
+// 80 minutes = ~44 hits/min of guaranteed-failing traffic), multiplying the
+// exact churn signature that gets the lane shed. After any REAL upstream
+// 429, hold upstream fire for one SHORT fixed window and let at most one
+// request through as the live probe; the first passing probe reopens the
+// lane instantly. Fixed 12s — no growth, no upstream anchors.
+const BURN_QUIET_MS = 12 * 1000;
+let lastUpstream429At = 0;
+let lastProbeForwardAt = 0;
+
 function quotaFrozen() {
   const now = Date.now();
   if (quotaState.logged && now >= quotaState.frozenUntil) {
@@ -311,6 +324,28 @@ function rotateProxySession(proxyUrl) {
   return head.replace(PROXY_SESSION_RE, fresh) + tail;
 }
 
+// COHERENCE (2026-11-02): one upstream session must present from ONE stable
+// egress IP for its whole life — that is the shape of a real CLI user (see
+// the opencodeProxySessions.js header) and the reason the sticky
+// `session-<id>` proxy segment exists. rotateProxySession() re-rolled a
+// random IP per attempt, so a pooled session "teleported" across residential
+// IPs on every request (worker log 2026-11-02 01:01:50-51: one ses_ id from
+// 3 sticky IPs in 0.6s; router log: one lane served via 4 member pools).
+// That churn is a farming signature no matter how faithful the headers are.
+// Derive the sticky segment from the session id instead: stable per lane,
+// rotates when the lane rotates (429 poison -> new session -> new IP), and
+// in-request retries still move IP because they mint a new session.
+function stickyProxyForSession(proxyUrl, sessionId) {
+  const raw = String(proxyUrl || "");
+  if (!raw) return proxyUrl;
+  const at = raw.lastIndexOf("@");
+  const head = at >= 0 ? raw.slice(0, at) : raw;
+  const tail = at >= 0 ? raw.slice(at) : "";
+  if (!PROXY_SESSION_RE.test(head)) return proxyUrl;
+  const sticky = crypto.createHash("sha256").update(String(sessionId || "")).digest("hex").slice(0, 8);
+  return head.replace(PROXY_SESSION_RE, `session-${sticky}`) + tail;
+}
+
 // Upstream decodes the prefix timestamp and refuses sessions whose time is in
 // the future or older than the free-tier window (live probes 2026-10-26: a
 // Date.now() session passed 10/10 while digest-derived ones passed 1/10). A
@@ -435,9 +470,19 @@ const SESSION_USED_PROP = Symbol("opencode.sessionUsed");
 // 200s) while the previous code iced mints behind an identity-wide exponential
 // backoff (60s..10min) and kept serving the dead lane — manufacturing minutes
 // of guaranteed 429s per cycle, with the freeze GROWING every failure. So:
-// no backoff. Mint a fresh identity the moment a lane dies; the small gap
-// below only throttles stampedes (single-flight already dedupes mints).
-const MIN_MINT_GAP_MS = 2 * 1000;
+// no backoff. Mint a fresh identity the moment a lane dies — but PACE the
+// mints: the 2026-10-28 wire evidence says upstream rejects sessions minted
+// <17s apart and accepts 48s+ gaps, and the 2026-11-02 01:11-01:12 storm
+// minted a "fresh identity" every 2-3s straight into a shed wave (MINT ->
+// LIMITED within the same second, failures 8..10 in five minutes). 45s is
+// the observed-accepted gap; the fire-discipline gate in directFetch
+// (BURN_QUIET_MS) is what stops the detectable upstream hits meanwhile.
+const MIN_MINT_GAP_MS = 45 * 1000;
+// Global floor across ALL conversation pools: agent swarms mint one lane per
+// subagent; without a shared floor the per-conversation guards add up to a
+// burst of never-seen sessions — the identity-churn signature.
+const GLOBAL_MINT_FLOOR_MS = 8 * 1000;
+let lastGlobalMintAt = 0;
 const stableSessionPools = new Map(); // identityKey -> { pool, mintFailures, backoffUntil, lastMintAt }
 const mintInflight = new Map(); // identityKey -> Promise<entry>
 
@@ -483,6 +528,7 @@ function mintSessionOnce(key, index) {
       state.pool[index] = fresh;
       state.lastMintAt = Date.now();
     }
+    lastGlobalMintAt = Date.now();
     console.log(`[OC-SESSION] MINT identity=…${key.slice(-12)} slot=${index} session=${fresh.sessionId} proj=…${projectForSession(fresh.sessionId).slice(-6)}`);
     return fresh;
   })().finally(() => mintInflight.delete(key));
@@ -529,7 +575,7 @@ async function pooledSessionIdAsync(credentials, hint) {
   // right away (single-flight). No backoff, ever: a fresh session passes the
   // instant the burned one dies (live logs 2026-11-01), so waiting only
   // manufactures 429s.
-  const mintReadyAt = (state.lastMintAt || 0) + MIN_MINT_GAP_MS;
+  const mintReadyAt = Math.max((state.lastMintAt || 0) + MIN_MINT_GAP_MS, lastGlobalMintAt + GLOBAL_MINT_FLOOR_MS);
   if (now >= mintReadyAt) {
     const fresh = await mintSessionOnce(key, index);
     return fresh.sessionId;
@@ -549,8 +595,12 @@ async function pooledSessionIdAsync(credentials, hint) {
     return bestHealthy.sessionId;
   }
 
-  // Nothing healthy in the pool: wait out the (tiny) mint guard, then rotate.
-  await sleepMs(Math.max(mintReadyAt - Date.now(), 0));
+  // Nothing healthy in the pool: wait a BOUNDED moment for the mint guard
+  // (never the full 45s — the unbounded wait stalled client requests 42s
+  // before failing), then mint anyway. A mint is local and invisible;
+  // whether the fresh session may actually touch upstream is decided by the
+  // fire-discipline gate in directFetch, not here.
+  await sleepMs(Math.min(Math.max(mintReadyAt - Date.now(), 0), 2500));
   const fresh = await mintSessionOnce(key, index);
   return fresh.sessionId;
 }
@@ -979,6 +1029,22 @@ export class OpenCodeExecutor extends BaseExecutor {
       ...args,
       credentials,
       directFetch: async (url, options, { proxyUrl } = {}) => {
+        // SIZE GATE (2026-11-02): bodies far beyond anything a real CLI sends
+        // (opencode compacts context; the A/B-proven ceiling is ~224KB) have
+        // never succeeded once — 1.1MB Claude Code dumps went 0-for-1000+
+        // tonight — and every attempt both guarantees a client failure and
+        // feeds the detector our worst signature. Reject locally, honestly.
+        const __maxBody = Number(process.env.OPENCODE_MAX_BODY_BYTES || 600 * 1024);
+        if (options && typeof options.body === "string" && options.body.length > __maxBody) {
+          console.log(`[OC-BODY] local 413: bytes=${options.body.length} cap=${__maxBody}`);
+          return new Response(JSON.stringify({
+            type: "error",
+            error: {
+              type: "invalid_request_error",
+              message: `Request too large for the OpenCode free lane: ${Math.round(options.body.length / 1024)}KB exceeds the ${Math.round(__maxBody / 1024)}KB cap. Compact or trim the conversation and retry.`,
+            },
+          }), { status: 413, headers: { "content-type": "application/json" } });
+        }
         if (quotaFrozen()) {
           if (!quotaState.logged) {
             console.log(`[OC-QUOTA] shed-wave cooldown until ${new Date(quotaState.frozenUntil).toISOString()} (cap ${quotaFreezeCapS()}s, lockout streak ${quotaLockoutStreak}, untrusted upstream anchor ignored) — failing fast`);
@@ -995,23 +1061,38 @@ export class OpenCodeExecutor extends BaseExecutor {
             },
           }), { status: 429, headers: { "content-type": "application/json", "retry-after": String(waitS), "x-oc-breaker": "synthetic" } });
         }
-        // Per-attempt identity: rotate the sticky proxy segment (fresh egress
-        // IP) and mint a fresh ses_ session + msg_ request id. A retry never
-        // re-rides a burned IP/session pair, which is what kept the pool
-        // degraded: one fixed sticky IP answered 429 for ~6.6h after burn.
-        const rotatedProxy = rotateProxySession(proxyUrl);
-        // ROTATION (2026-11-01): attempt #1 rides the pooled lane session
-        // chosen by prepareRequestCredentials; every RETRY attempt rotates to
-        // a brand-new ses_ (rewriting the four session headers below and the
-        // body cache key) so a dead lane is never re-ridden inside one client
-        // request. base.js re-enters this closure per network retry with the
-        // same headers object — without this, the retry re-uses the exact
-        // session upstream just 429ed. Fresh ids only appear after an actual
-        // failure, so identity churn stays bounded. A 429 poisons the lane via
-        // markSessionLimited and the pool rotates it for the next request.
+        // FIRE DISCIPLINE (see BURN_QUIET_MS): after a real 429, at most one
+        // request per fixed window reaches upstream as the live probe;
+        // everyone else fails fast locally instead of amplifying the burn.
+        {
+          const __now = Date.now();
+          const __since429 = __now - lastUpstream429At;
+          if (__since429 < BURN_QUIET_MS) {
+            if (__now - lastProbeForwardAt < BURN_QUIET_MS) {
+              const waitS = Math.max(1, Math.ceil((BURN_QUIET_MS - __since429) / 1000));
+              return new Response(JSON.stringify({
+                type: "error",
+                error: {
+                  type: "FreeUsageLimitError",
+                  message: `Free lane is in a short post-429 quiet window — holding upstream fire (~${waitS}s) so the burn is not amplified`,
+                },
+              }), { status: 429, headers: { "content-type": "application/json", "retry-after": String(waitS), "x-oc-breaker": "quiet" } });
+            }
+            lastProbeForwardAt = __now;
+          }
+        }
+        // ROTATION (2026-11-01) + COHERENCE (2026-11-02): attempt #1 rides the
+        // pooled lane session chosen by prepareRequestCredentials; every RETRY
+        // attempt rotates to a brand-new ses_ (rewriting the four session
+        // headers below and the body cache key) so a dead lane is never
+        // re-ridden inside one client request. The egress IP is no longer a
+        // fresh random pick per attempt — it is derived from the lane session
+        // (stickyProxyForSession), so one lane holds one (session, project,
+        // IP) triple for its life; retries move all three together.
         ocRetryAttempt += 1;
         let attemptSession = (options && options.headers && options.headers["x-opencode-session"]) || generateSessionId();
         if (ocRetryAttempt > 1) attemptSession = generateSessionId();
+        const rotatedProxy = stickyProxyForSession(proxyUrl, attemptSession);
         if (options && options.headers) {
           // 2026-11-01: the retry closure must keep the wire byte-identical to
           // the current CLI capture — the four session headers including the
@@ -1077,6 +1158,7 @@ export class OpenCodeExecutor extends BaseExecutor {
         // deliberately do NOT fail open to native in-process fetch: Node's
         // OpenSSL ClientHello is refused by the upstream JA4 gate with the
         // very same 429 FreeUsageLimitError.
+        lastProbeForwardAt = Date.now();
         const response = await opencodeWorkerFetch(url, {
           method: options.method,
           headers: options.headers,
@@ -1087,6 +1169,9 @@ export class OpenCodeExecutor extends BaseExecutor {
         // member, or the client's next turn) reads as a fresh bucket instead
         // of hammering the burned one until the upstream window resets.
         if (response && response.status === 429) {
+          // Real upstream 429: arm the short fire-discipline window (fixed
+          // 12s, one probe) so the burn is not amplified by member-walking.
+          lastUpstream429At = Date.now();
           // Daily-cap detection first: a long retry-after freezes the lane
           // globally (see quotaState) so nothing else hits upstream today.
           noteQuotaRetryAfter(response);

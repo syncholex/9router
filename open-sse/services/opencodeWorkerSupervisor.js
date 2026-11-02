@@ -104,7 +104,7 @@ const server = http.createServer((req, res) => {
     try {
       const h = parsed.headers || {};
       const md5 = crypto.createHash("md5").update(String(parsed.body || "")).digest("hex").slice(0, 10);
-      console.log(`[oc-worker] req url=${parsed.url} proxySid=${(String(parsed.proxyUrl || "").match(/session-([a-z0-9]+)/) || [])[1]} bodyLen=${(parsed.body || "").length} md5=${md5} hdrJson=${JSON.stringify(h).length} ua=${String(h["User-Agent"] || h["user-agent"] || "?").slice(0, 50)} ses=${String(h["x-opencode-session"] || "?").slice(0, 20)} req=${String(h["x-opencode-request"] || "?").slice(0, 20)} timeoutMs=${parsed.timeoutMs}`);
+      console.log(`[oc-worker] req url=${parsed.url} proxyHost=${(() => { try { return parsed.proxyUrl ? new URL(parsed.proxyUrl).host + "|" + decodeURIComponent(new URL(parsed.proxyUrl).username).slice(0,40) : "NONE"; } catch { return "BADURL"; } })()} bodyLen=${(parsed.body || "").length} md5=${md5} hdrJson=${JSON.stringify(h).length} ua=${String(h["User-Agent"] || h["user-agent"] || "?").slice(0, 50)} ses=${String(h["x-opencode-session"] || "?").slice(0, 20)} req=${String(h["x-opencode-request"] || "?").slice(0, 20)} timeoutMs=${parsed.timeoutMs}`);
     } catch { }
     doFetch(parsed, res, req.aborted ? req : undefined);
   });
