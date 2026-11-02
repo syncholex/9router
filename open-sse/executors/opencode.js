@@ -982,7 +982,7 @@ export class OpenCodeExecutor extends BaseExecutor {
             type: "error",
             error: {
               type: "FreeUsageLimitError",
-              message: `Upstream free lane is temporarily shedding anonymous traffic (shed wave); router re-probes in ~${waitS}s`,
+              message: `Free lane temporarily unavailable — upstream returned 429 for every available session; router re-probes automatically in ~${waitS}s`,
             },
           }), { status: 429, headers: { "content-type": "application/json", "retry-after": String(waitS), "x-oc-breaker": "synthetic" } });
         }
