@@ -85,6 +85,14 @@ import {
 const quotaState = { frozenUntil: 0, retryAfterS: 0, logged: false };
 const QUOTA_FREEZE_MIN_S = 30;
 const QUOTA_FREEZE_CAP_S = 60;
+// 2026-11-02: the free-lane wear window EXTENDS on every hit (live: retry-after
+// grew 6814s -> 85391s while re-probing every 60s). Fixed 60s re-probes keep
+// the pool locked out. Back off harder each consecutive lockout; any 200 resets.
+const QUOTA_FREEZE_CAP_STEPS_S = [60, 120, 300, 600];
+let quotaLockoutStreak = 0;
+function quotaFreezeCapS() {
+  return QUOTA_FREEZE_CAP_STEPS_S[Math.min(quotaLockoutStreak, QUOTA_FREEZE_CAP_STEPS_S.length - 1)];
+}
 // 2026-11-01: with the correct wire shape ~9/10 pool credentials answer 200;
 // a single burned IP can still return a long upstream retry-after ("daily
 // budget" variant). One such response must not freeze the whole lane for
@@ -95,7 +103,7 @@ const quotaFreezeHits = [];
 
 function noteQuotaFreezeSeconds(ra, minS = QUOTA_FREEZE_MIN_S) {
   if (!Number.isFinite(ra) || ra < minS) return;
-  ra = Math.min(ra, QUOTA_FREEZE_CAP_S); // the anchor is untrusted — cap the freeze
+  ra = Math.min(ra, quotaFreezeCapS()); // anchor untrusted — tiered cap, streak-aware
   const nowMs = Date.now();
   while (quotaFreezeHits.length && nowMs - quotaFreezeHits[0] > QUOTA_FREEZE_WINDOW_MS) quotaFreezeHits.shift();
   quotaFreezeHits.push(nowMs);
@@ -105,6 +113,7 @@ function noteQuotaFreezeSeconds(ra, minS = QUOTA_FREEZE_MIN_S) {
     quotaState.frozenUntil = until;
     quotaState.retryAfterS = Math.round(ra);
     quotaState.logged = false;
+    quotaLockoutStreak += 1;
   }
 }
 
@@ -972,7 +981,7 @@ export class OpenCodeExecutor extends BaseExecutor {
       directFetch: async (url, options, { proxyUrl } = {}) => {
         if (quotaFrozen()) {
           if (!quotaState.logged) {
-            console.log(`[OC-QUOTA] shed-wave cooldown until ${new Date(quotaState.frozenUntil).toISOString()} (capped ${QUOTA_FREEZE_CAP_S}s, untrusted upstream anchor ignored) — failing fast`);
+            console.log(`[OC-QUOTA] shed-wave cooldown until ${new Date(quotaState.frozenUntil).toISOString()} (cap ${quotaFreezeCapS()}s, lockout streak ${quotaLockoutStreak}, untrusted upstream anchor ignored) — failing fast`);
             quotaState.logged = true;
           }
           const waitS = Math.max(1, Math.ceil((quotaState.frozenUntil - Date.now()) / 1000));
@@ -1081,6 +1090,7 @@ export class OpenCodeExecutor extends BaseExecutor {
           // Daily-cap detection first: a long retry-after freezes the lane
           // globally (see quotaState) so nothing else hits upstream today.
           noteQuotaRetryAfter(response);
+          if (response.status === 200) quotaLockoutStreak = 0;
           // Poison the pooled lane that served this request so the very next
           // request rotates to a fresh identity instead of re-riding it
           // (in-request retries already rotated inside directFetch above).
