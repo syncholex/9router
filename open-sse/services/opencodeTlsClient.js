@@ -37,7 +37,14 @@ const OPENCODE_CIPHER_LIST = [
 
 const DEFAULT_TIMEOUT_MS = 120000;
 
-let sessionPromise = null;
+// PROXY BINDING (2026-11-02): opencodeTlsFetch() silently DROPPED the caller's
+// proxyUrl — every "proxied" request went out direct from the box IP, which is
+// why egress rotation had no effect on the wire. wreq-js takes the proxy at
+// SESSION level (CreateSessionOptions.proxy), so cache one session per proxy
+// URL. The worker child is a fresh process per attempt, so a per-attempt proxy
+// still gets its own session; non-worker callers (proxyUrl undefined) keep the
+// original single direct session.
+const sessionPromises = new Map(); // proxyUrl("" = direct) -> Promise<Session>
 
 export class OpencodeTlsUnavailableError extends Error {
   constructor(message) {
@@ -46,29 +53,34 @@ export class OpencodeTlsUnavailableError extends Error {
   }
 }
 
-async function loadSession() {
-  if (!sessionPromise) {
-    sessionPromise = (async () => {
+async function loadSession(proxyUrl) {
+  const key = String(proxyUrl || "");
+  let p = sessionPromises.get(key);
+  if (!p) {
+    p = (async () => {
       const wreq = await loadRuntimeDep("wreq-js");
       if (typeof wreq.createSession !== "function") {
         throw new Error("wreq-js runtime is missing createSession");
       }
-      return wreq.createSession({
+      const sessionOptions = {
         emulation: { tlsOptions: { cipherList: OPENCODE_CIPHER_LIST } },
-      });
+      };
+      if (key) sessionOptions.proxy = key;
+      return wreq.createSession(sessionOptions);
     })().catch((error) => {
-      sessionPromise = null;
+      sessionPromises.delete(key);
       throw error;
     });
+    sessionPromises.set(key, p);
   }
-  return sessionPromise;
+  return p;
 }
 
-/** Drop the cached session so the next call builds a fresh one. */
+/** Drop cached sessions so the next call builds fresh ones. */
 export function resetOpencodeTlsSession() {
-  const pending = sessionPromise;
-  sessionPromise = null;
-  pending?.then((session) => session.close?.()).catch(() => {});
+  const pending = [...sessionPromises.values()];
+  sessionPromises.clear();
+  pending.forEach((p) => p.then((session) => session.close?.()).catch(() => {}));
 }
 
 /**
@@ -78,10 +90,10 @@ export function resetOpencodeTlsSession() {
  * Streaming is preserved: the response body is handed over as the live
  * ReadableStream, never buffered.
  */
-export async function opencodeTlsFetch(url, init = {}, { signal, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
+export async function opencodeTlsFetch(url, init = {}, { signal, timeoutMs = DEFAULT_TIMEOUT_MS, proxyUrl } = {}) {
   let session;
   try {
-    session = await loadSession();
+    session = await loadSession(proxyUrl);
   } catch (error) {
     throw new OpencodeTlsUnavailableError(
       `wreq-js unavailable (${error instanceof Error ? error.message : "unknown"}) — install the optional wreq-js dependency to reach the OpenCode free tier`
