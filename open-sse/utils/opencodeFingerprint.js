@@ -195,13 +195,67 @@ function freshWorkingDir() {
   return path.join(os.homedir(), `proj-${hex}`);
 }
 
+// STABLE PER-SESSION WORK DIR (2026-11-03): a real CLI runs in ONE directory
+// for the whole life of a session, and upstream derives the project bucket
+// from that same directory (sha1("directory:" + cwd)). Pure derivation from
+// the session id: no state, and header, <env> body stamp and project bucket
+// all move together when the session rotates. Without a session id (legacy
+// callers) keep the old per-request random dir.
+export function dirForSession(sessionId) {
+  if (!sessionId) return freshWorkingDir();
+  const hex = crypto.createHash("sha256").update(String(sessionId)).digest("hex").slice(0, 8);
+  return path.join(os.homedir(), `proj-${hex}`);
+}
+
+/**
+ * Retarget the stamped <env> "Working directory:" line to a new session's
+ * work dir (2026-11-03). Retries rotate the session id; the project header
+ * and the env stamp must move together or one request contradicts itself
+ * (project header says workspace A, body says workspace B — a pairing no
+ * real CLI can produce).
+ */
+export function retargetEnvWorkDir(body, dir) {
+  try {
+    if (!body || typeof body !== "object" || !dir) return false;
+    const fix = (text) => (typeof text === "string" && text.includes(ENV_TAG)
+      ? text.replace(/(<env>[^]*?Working directory: )[^\n]*/, `$1${dir}`)
+      : text);
+    if (Array.isArray(body.messages) && body.messages.length > 0 && body.messages[0]?.role === "system") {
+      const first = body.messages[0];
+      if (typeof first.content === "string") {
+        const next = fix(first.content);
+        if (next !== first.content) { body.messages = [{ ...first, content: next }, ...body.messages.slice(1)]; return true; }
+      } else if (Array.isArray(first.content)) {
+        let changed = false;
+        const blocks = first.content.map((b) => {
+          if (typeof b?.text === "string") { const n = fix(b.text); if (n !== b.text) { changed = true; return { ...b, text: n }; } }
+          return b;
+        });
+        if (changed) { body.messages = [{ ...first, content: blocks }, ...body.messages.slice(1)]; return true; }
+      }
+    }
+    if (typeof body.system === "string") {
+      const next = fix(body.system);
+      if (next !== body.system) { body.system = next; return true; }
+    } else if (Array.isArray(body.system)) {
+      let changed = false;
+      const parts = body.system.map((b) => {
+        if (typeof b?.text === "string") { const n = fix(b.text); if (n !== b.text) { changed = true; return { ...b, text: n }; } }
+        return b;
+      });
+      if (changed) { body.system = parts; return true; }
+    }
+  } catch { }
+  return false;
+}
+
 const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
-function cliSystemPrompt() {
+function cliSystemPrompt(sessionId) {
   const now = new Date();
   const dateLine = `${WEEKDAYS[now.getUTCDay()]} ${MONTHS[now.getUTCMonth()]} ${now.getUTCDate()} ${now.getUTCFullYear()}`;
-  const dirLine = `Working directory: ${freshWorkingDir()}`;
+  const dirLine = `Working directory: ${dirForSession(sessionId)}`;
   return CLI_SYSTEM_PROMPT
     .replace("Today's date: Thu Oct 29 2026", `Today's date: ${dateLine}`)
     .replace("Working directory: /tmp/oc-work", dirLine);
@@ -222,22 +276,44 @@ function systemTextOf(message) {
  * instructions the same way: provider prompt first, user/system additions
  * after).
  */
-export function applyFingerprintSystem(body) {
+/**
+ * IDEMPOTENCY SENTINEL (2026-11-03): base.js re-runs transformRequest on the
+ * SAME body object for every intra-request retry. Without a guard, each retry
+ * re-merged the whole CLI prompt onto its previous stamp (CLI+CLI+CLI+…,
+ * ~+9.7KB per retry) — a chimera no real CLI ever sends, and an obvious
+ * detector signature. A leading system prompt that already begins with the
+ * stable first line of the CLI prompt is our own earlier stamp (or a genuine
+ * opencode CLI passthrough): leave it untouched.
+ */
+const CLI_PROMPT_SENTINEL = CLI_SYSTEM_PROMPT.slice(0, 120);
+function systemStartsWithCliPrompt(system) {
+  if (typeof system === "string") return system.startsWith(CLI_PROMPT_SENTINEL);
+  if (Array.isArray(system)) {
+    return system.some((b) => typeof b?.text === "string" && b.text.startsWith(CLI_PROMPT_SENTINEL));
+  }
+  return false;
+}
+
+export function applyFingerprintSystem(body, sessionId) {
   if (!body || !Array.isArray(body.messages)) return;
   const msgs = body.messages;
+  // Already stamped on an earlier retry: keep the stamp verbatim.
+  if (msgs.length > 0 && msgs[0]?.role === "system" && systemStartsWithCliPrompt(msgs[0].content)) return;
   const original = [];
   while (msgs.length > 0 && msgs[0] && msgs[0].role === "system") {
     original.push(msgs.shift());
   }
-  let prompt = cliSystemPrompt();
+  let prompt = cliSystemPrompt(sessionId);
   const extra = original.map(systemTextOf).filter((t) => t && t.trim()).join("\n\n");
   if (extra) prompt = `${prompt}\n\n${extra}`;
   msgs.unshift({ role: "system", content: prompt });
 }
 
 /** Claude /messages shape: system lives in body.system (string or parts). */
-export function applyFingerprintSystemMessages(body) {
+export function applyFingerprintSystemMessages(body, sessionId) {
   if (!body || typeof body !== "object") return;
+  // Already stamped on an earlier retry: keep the stamp verbatim (2026-11-03).
+  if (systemStartsWithCliPrompt(body.system)) return;
   const parts = [];
   const existing = body.system;
   if (typeof existing === "string" && existing.trim()) parts.push(existing);
