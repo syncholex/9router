@@ -98,14 +98,11 @@ import {
 //     while the dev shape was shed at >=~160KB; kept for big payloads
 //   - dev build: small bodies only (upstream sheds it on big payloads)
 const DOWNSTREAM_UA = Symbol("opencode.downstreamUa");
+// 2026-11-03 WIRE CAPTURE (real CLI forwarded through clean egress): the v2
+// dev CLI presents exactly one identity on the wire. Fabricated versions
+// ("stable/2.2.5" was never released) are non-compliant by construction.
 const OPENCODE_FINGERPRINTS = [
-  { ua: "opencode/stable/2.2.5/cli", client: "cli", bigSafe: true },
-  { ua: "opencode/stable/2.2.5/cli", client: "cli", bigSafe: true },
-  { ua: "opencode/stable/2.2.5/cli", client: "cli", bigSafe: true },
-  { ua: "opencode/stable/2.2.4/cli", client: "cli", bigSafe: true },
-  { ua: "opencode/1.19.5 ai-sdk/5.0.83", client: "cli", bigSafe: true },
-  { ua: "opencode/1.19.5 ai-sdk/provider-utils/4.0.23 runtime/bun/1.4.4", client: "cli", bigSafe: true },
-  { ua: "opencode/dev/0.0.0-dev-202610272228/cli-node", client: "cli-node", bigSafe: false },
+  { ua: "opencode/dev/0.0.0-dev-202610272228/cli-node", client: "cli-node", bigSafe: true },
 ];
 const BIG_BODY_BYTES = 130 * 1024;
 const sessionFingerprints = new Map();
@@ -113,13 +110,7 @@ let fpCursor = crypto.randomBytes(4).readUInt32BE(0);
 function fingerprintForSession(session, bodyLen) {
   let fp = sessionFingerprints.get(session);
   if (!fp) {
-    const big = Number(bodyLen) >= BIG_BODY_BYTES;
-    // 2026-11-02 captures: 1.19.5 only proven to ~224KB and sheds at harness
-    // sizes (300-400KB real 429s); stable/2.2.x is proven to 600KB. Big
-    // bodies therefore draw ONLY the stable builds.
-    const pool = big
-      ? OPENCODE_FINGERPRINTS.filter((f) => f.bigSafe && f.ua.startsWith("opencode/stable/"))
-      : OPENCODE_FINGERPRINTS;
+    const pool = OPENCODE_FINGERPRINTS;
     fp = pool[fpCursor % pool.length];
     fpCursor = (fpCursor + 1) % pool.length;
     sessionFingerprints.set(session, fp);
@@ -128,14 +119,6 @@ function fingerprintForSession(session, bodyLen) {
       const oldest = sessionFingerprints.keys().next().value;
       sessionFingerprints.delete(oldest);
     }
-  } else if ((!fp.bigSafe || !fp.ua.startsWith("opencode/stable/")) && Number(bodyLen) >= BIG_BODY_BYTES) {
-    // Lane's fingerprint is one upstream sheds for large payloads: swap the
-    // lane to a big-safe stable one (upstream reads UA per request).
-    const pool = OPENCODE_FINGERPRINTS.filter((f) => f.bigSafe && f.ua.startsWith("opencode/stable/"));
-    fp = pool[fpCursor % pool.length];
-    fpCursor = (fpCursor + 1) % pool.length;
-    sessionFingerprints.set(session, fp);
-    console.log(`[OC-FP] big body on shed-prone lane -> ua="${fp.ua}" bodyLen=${bodyLen}`);
   }
   return fp;
 }
@@ -201,7 +184,7 @@ initProxySessionStore({ sessionIdFactory: generateSessionId });
 function hasValidOpencodeVersion(ua) {
   const s = String(ua || "").trim();
   // v2 prerelease shape: opencode/<channel>/<semver>/<name>
-  if (/^opencode\/[a-z0-9-]+\/\d+\.\d+\.\d+\/[a-z0-9-]+/i.test(s)) return true;
+  if (/^opencode\/[a-z0-9-]+\/\d+\.\d+\.\d+[^/]*\/[a-z0-9-]+/i.test(s)) return true;
   // v1 stable shape: opencode/<semver>[ ai-sdk/... runtime/bun/...]
   return /^opencode\/\d+\.\d+(\.\d+)?(\s|$)/i.test(s);
 }
@@ -1042,13 +1025,16 @@ export class OpenCodeExecutor extends BaseExecutor {
           // project and msg_ id rotate together per attempt; no b3/traceparent
           // (no released CLI sends them).
           delete options.headers["X-Session-Id"];
-          delete options.headers["b3"];
-          delete options.headers["traceparent"];
-          delete options.headers["accept-language"];
-          delete options.headers["sec-fetch-mode"];
           delete options.headers["x-session-affinity"];
           delete options.headers["x-session-id"];
           delete options.headers["x-opencode-request"];
+          // 2026-11-03 wire parity: session-stable trace id, fresh span per retry.
+          const __trR = sessionTraceId(attemptSession);
+          const __spanR = crypto.randomBytes(8).toString("hex");
+          options.headers["b3"] = `${__trR}-${__spanR}-1-${crypto.randomBytes(8).toString("hex")}`;
+          options.headers["traceparent"] = `00-${__trR}-${__spanR}-01`;
+          options.headers["accept-language"] = "*";
+          options.headers["sec-fetch-mode"] = "cors";
           options.headers["x-opencode-session"] = attemptSession;
           options.headers["x-opencode-session-id"] = attemptSession;
           // The retry must never re-ride the (project, session) bucket upstream
@@ -1063,13 +1049,13 @@ export class OpenCodeExecutor extends BaseExecutor {
             const __fp = fingerprintForSession(attemptSession, typeof options.body === "string" ? options.body.length : 0);
             options.headers["user-agent"] = __fp.ua;
             options.headers["x-opencode-client"] = __fp.client;
-            if (/^opencode\/[a-z0-9-]+\/\d+\.\d+\.\d+\/[a-z0-9-]+/i.test(__fp.ua)) {
+            if (/^opencode\/[a-z0-9-]+\/\d+\.\d+\.\d+[^/]*\/[a-z0-9-]+/i.test(__fp.ua)) {
               options.headers["x-session-affinity"] = attemptSession;
               options.headers["x-session-id"] = attemptSession;
             } else {
               options.headers["x-opencode-request"] = generateRequestId();
             }
-          } else if (/^opencode\/[a-z0-9-]+\/\d+\.\d+\.\d+\/[a-z0-9-]+/i.test(String(options.headers["user-agent"] || "").trim())) {
+          } else if (/^opencode\/[a-z0-9-]+\/\d+\.\d+\.\d+[^/]*\/[a-z0-9-]+/i.test(String(options.headers["user-agent"] || "").trim())) {
             options.headers["x-session-affinity"] = attemptSession;
             options.headers["x-session-id"] = attemptSession;
           } else {
@@ -1201,23 +1187,25 @@ export class OpenCodeExecutor extends BaseExecutor {
     // upstream sheds non-stable UAs at those sizes, so a big body always
     // presents the proven big-safe stable build — even overriding a real
     // downstream opencode CLI UA.
-    let __forcedStable = false;
-    if (__bodyLen >= BIG_BODY_BYTES && !String(__ua).startsWith("opencode/stable/")) {
-      __ua = "opencode/stable/2.2.5/cli";
-      __forcedStable = true;
-      console.log(`[OC-FP] big body ${Math.round(__bodyLen / 1024)}KB -> forced stable UA${isOpencodeDownstream ? " (downstream override)" : ""}`);
-    }
-    const __isV2 = /^opencode\/[a-z0-9-]+\/\d+\.\d+\.\d+\/[a-z0-9-]+/i.test(String(__ua).trim());
+    const __isV2 = /^opencode\/[a-z0-9-]+\/\d+\.\d+\.\d+[^/]*\/[a-z0-9-]+/i.test(String(__ua).trim());
     const headers = {
       "content-type": "application/json",
       "authorization": "Bearer public",
       "user-agent": __ua,
-      "x-opencode-client": __forcedStable ? "cli" : (lower["x-opencode-client"] || __fp.client),
+      "x-opencode-client": lower["x-opencode-client"] || __fp.client,
       "x-opencode-project": lower["x-opencode-project"] || projectForSession(session),
       "x-opencode-session": session,
       "x-opencode-session-id": session,
       "accept": "*/*",
+      "accept-language": "*",
+      "sec-fetch-mode": "cors",
     };
+    // 2026-11-03 wire capture: the real v2 dev CLI sends a session-stable
+    // trace id with a fresh span + parent span on EVERY inference call.
+    const __tr = sessionTraceId(session);
+    const __span = crypto.randomBytes(8).toString("hex");
+    headers["b3"] = `${__tr}-${__span}-1-${crypto.randomBytes(8).toString("hex")}`;
+    headers["traceparent"] = `00-${__tr}-${__span}-01`;
     if (__isV2) {
       headers["x-session-affinity"] = session;
       headers["x-session-id"] = session;
