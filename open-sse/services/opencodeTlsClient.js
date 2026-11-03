@@ -37,6 +37,18 @@ const OPENCODE_CIPHER_LIST = [
 
 const DEFAULT_TIMEOUT_MS = 120000;
 
+// BUN-NATIVE FAST PATH (2026-11-04): when the runtime IS Bun, use native fetch
+// directly. Bun's BoringSSL hello IS the real CLI's hello (Bun 1.4.4 native vs
+// CLI capture: identical JA3 1523504b38f0fae0d881d4b6554aac1b, JA4
+// t13d1713h1_5b57614c22b0_7f527383e249, HTTP/1.1) — byte-for-byte, no
+// impersonation gap. wreq's rustls engine cannot emit Bun's full list: it
+// rejects sigalg 0807 (rsa_pss_pss_sha512, [INVALID_SIGNATURE_ALGORITHM]), so
+// even a tuned wreq session stays one algorithm short (ja4 ext-hash mismatch).
+// Bun fetch supports per-request proxies (verified live: egress via
+// ipv6resi sticky session, CONNECT + end-to-end BoringSSL). TLS measurement:
+// probe fp-diff on 2026-11-04 (peet.ws).
+const IS_BUN_RUNTIME = typeof globalThis.Bun !== "undefined";
+
 // PROXY BINDING (2026-11-02): opencodeTlsFetch() silently DROPPED the caller's
 // proxyUrl — every "proxied" request went out direct from the box IP, which is
 // why egress rotation had no effect on the wire. wreq-js takes the proxy at
@@ -63,7 +75,22 @@ async function loadSession(proxyUrl) {
         throw new Error("wreq-js runtime is missing createSession");
       }
       const sessionOptions = {
-        emulation: { tlsOptions: { cipherList: OPENCODE_CIPHER_LIST } },
+        // BUN-MATCHING EMULATION (2026-11-04 peet.ws tuning): h1-only ALPN (the
+        // CLI speaks HTTP/1.1, not h2), OCSP stapling + SCT (Bun sends both),
+        // no GREASE curve (Bun sends none), Bun's exact curve order. Residual,
+        // unfixable in rustls: sigalg 0807 rejected by wreq -> ja4 ext-hash
+        // differs. This path only runs under Node; the Bun runtime path above
+        // is byte-exact.
+        emulation: {
+          tlsOptions: {
+            cipherList: OPENCODE_CIPHER_LIST,
+            alpnProtocols: ["HTTP1"],
+            enableOcspStapling: true,
+            enableSignedCertTimestamps: true,
+            greaseEnabled: false,
+            curvesList: "X25519MLKEM768:X25519:P-256:P-384",
+          },
+        },
       };
       if (key) sessionOptions.proxy = key;
       return wreq.createSession(sessionOptions);
@@ -91,6 +118,19 @@ export function resetOpencodeTlsSession() {
  * ReadableStream, never buffered.
  */
 export async function opencodeTlsFetch(url, init = {}, { signal, timeoutMs = DEFAULT_TIMEOUT_MS, proxyUrl } = {}) {
+  // BUN-NATIVE FAST PATH: native fetch = the exact CLI fingerprint on the wire.
+  if (IS_BUN_RUNTIME) {
+    const opts = {
+      method: init.method || "GET",
+      headers: init.headers,
+      redirect: "follow",
+      signal: signal || AbortSignal.timeout(timeoutMs),
+    };
+    if (init.body !== undefined) opts.body = init.body;
+    if (proxyUrl) opts.proxy = proxyUrl;
+    return fetch(url, opts);
+  }
+
   let session;
   try {
     session = await loadSession(proxyUrl);

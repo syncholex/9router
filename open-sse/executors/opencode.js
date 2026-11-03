@@ -1188,31 +1188,37 @@ export class OpenCodeExecutor extends BaseExecutor {
     // presents the proven big-safe stable build — even overriding a real
     // downstream opencode CLI UA.
     const __isV2 = /^opencode\/[a-z0-9-]+\/\d+\.\d+\.\d+[^/]*\/[a-z0-9-]+/i.test(String(__ua).trim());
-    const headers = {
-      "content-type": "application/json",
-      "authorization": "Bearer public",
-      "user-agent": __ua,
-      "x-opencode-client": lower["x-opencode-client"] || __fp.client,
-      "x-opencode-project": lower["x-opencode-project"] || projectForSession(session),
-      "x-opencode-session": session,
-      "x-opencode-session-id": session,
-      "accept": "*/*",
-      "accept-language": "*",
-      "sec-fetch-mode": "cors",
-    };
+    // HEADER ORDER (2026-11-04): byte-order parity with the live v2 dev CLI
+    // capture (oc-capture-v2-cli-20261103.jsonl arrival order). Bun serializes
+    // custom headers in insertion order; the CLI inserts exactly:
+    // session-id, affinity, session-id, UA, project, session, client,
+    // authorization, content-type, b3, traceparent, accept, accept-language,
+    // sec-fetch-mode — then Bun appends accept-encoding + content-length.
+    const headers = {};
+    headers["x-opencode-session-id"] = session;
+    if (__isV2) {
+      headers["x-session-affinity"] = session;
+      headers["x-session-id"] = session;
+    }
+    headers["user-agent"] = __ua;
+    headers["x-opencode-project"] = lower["x-opencode-project"] || projectForSession(session);
+    headers["x-opencode-session"] = session;
+    headers["x-opencode-client"] = lower["x-opencode-client"] || __fp.client;
+    if (!__isV2) {
+      // v1: the triggering user-message id rides EVERY inference request.
+      headers["x-opencode-request"] = generateRequestId();
+    }
+    headers["authorization"] = "Bearer public";
+    headers["content-type"] = "application/json";
     // 2026-11-03 wire capture: the real v2 dev CLI sends a session-stable
     // trace id with a fresh span + parent span on EVERY inference call.
     const __tr = sessionTraceId(session);
     const __span = crypto.randomBytes(8).toString("hex");
     headers["b3"] = `${__tr}-${__span}-1-${crypto.randomBytes(8).toString("hex")}`;
     headers["traceparent"] = `00-${__tr}-${__span}-01`;
-    if (__isV2) {
-      headers["x-session-affinity"] = session;
-      headers["x-session-id"] = session;
-    } else {
-      // v1: the triggering user-message id rides EVERY inference request.
-      headers["x-opencode-request"] = generateRequestId();
-    }
+    headers["accept"] = "*/*";
+    headers["accept-language"] = "*";
+    headers["sec-fetch-mode"] = "cors";
     if (isOpencodeDownstream) headers[DOWNSTREAM_UA] = true;
     if (url.endsWith("/messages")) headers["anthropic-version"] = ANTHROPIC_API_VERSION;
     return headers;

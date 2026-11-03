@@ -11,6 +11,7 @@
 // kills the child.
 import http from "node:http";
 import crypto from "node:crypto";
+import fs from "node:fs";
 import { spawn } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -18,6 +19,12 @@ import readline from "node:readline";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CHILD_PATH = path.join(__dirname, "opencodeWorkerChild.js");
+// Child runtime: Bun if installed (byte-exact CLI TLS hello via native fetch),
+// else the supervisor's own node (wreq-js fallback inside opencodeTlsFetch).
+const CHILD_RUNTIME =
+  process.env.OC_CHILD_RUNTIME ||
+  (fs.existsSync("/usr/local/bin/bun") ? "/usr/local/bin/bun" : process.execPath);
+console.log(`[oc-sup] child runtime: ${CHILD_RUNTIME}`);
 const PORT = parseInt(process.env.OC_WORKER_PORT || "20137", 10);
 const MAX_CONCURRENT = Math.max(1, parseInt(process.env.OC_WORKER_MAX || "8", 10) || 8);
 const CHILD_TIMEOUT_MS = 180000;
@@ -37,7 +44,11 @@ function release() {
 
 function doFetch(reqBody, res, clientAbort) {
   acquire();
-  const child = spawn(process.execPath, [CHILD_PATH], { stdio: ["pipe", "pipe", "pipe", "pipe"] });
+  // BUN CHILD RUNTIME (2026-11-04): the child's upstream fetch must present
+  // the real CLI's TLS hello. Under Bun, opencodeTlsFetch uses native fetch
+  // (byte-exact BoringSSL hello); under Node it falls back to wreq-js, which
+  // cannot match Bun's sigalg list. Prefer Bun when installed.
+  const child = spawn(CHILD_RUNTIME, [CHILD_PATH], { stdio: ["pipe", "pipe", "pipe", "pipe"] });
   let settled = false;
   const kill = () => { try { child.kill("SIGKILL"); } catch { } };
   const onAbort = () => kill();
