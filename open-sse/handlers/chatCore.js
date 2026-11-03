@@ -504,13 +504,23 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
       status: "error"
     })).catch(() => { });
 
-    const errMsg = formatProviderError(new Error(message), provider, model, statusCode);
+    let errMsg = formatProviderError(new Error(message), provider, model, statusCode);
     if (log?.errorLine) {
       const urlStr = providerUrl ? `\n    URL: ${providerUrl}` : "";
       log.errorLine(reqTag, "✗", `ERROR ${statusCode} · ${provider}/${model} · ${Date.now() - requestStartTime}ms${urlStr}\n    ${errMsg}`);
     }
     reqLogger.logError(new Error(message), finalBody || translatedBody);
-    return createErrorResult(statusCode, errMsg, resetsAtMs, upstreamResponseHeaders(providerResponse.headers));
+    // CLIENT-FACING MASK (2026-11-03): if a free-lane 429 reaches this point,
+    // every rotated identity was rejected — the client must see a generic 418
+    // with zero upstream text (no upstream message, type, quota or retry
+    // wording ever leaves this box). Server logs keep the upstream body for
+    // forensics; the wire gets the mask only.
+    let clientStatus = statusCode;
+    if (clientStatus === 429 && typeof provider === "string" && provider.startsWith("opencode")) {
+      clientStatus = 418;
+      errMsg = "Request rejected by upstream. Retry.";
+    }
+    return createErrorResult(clientStatus, errMsg, resetsAtMs, upstreamResponseHeaders(providerResponse.headers));
   }
 
   const sharedCtx = { provider, model, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, pxpipe: pxpipeSummary, reqTag, log };

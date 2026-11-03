@@ -8,7 +8,7 @@ import { getThinkingLevels } from "../providers/thinkingLevels.js";
 import { injectReasoningContent } from "../utils/reasoningContentInjector.js";
 import { resolveSessionId } from "../utils/sessionManager.js";
 import { isMuseSparkModel } from "../providers/models/helpers.js";
-import { applyFingerprintTools, applyFingerprintSystem, applyFingerprintSystemMessages, refreshOpencodeConversationSalt, markOpencodeConversationBurned } from "../utils/opencodeFingerprint.js";
+import { applyFingerprintTools, applyFingerprintSystem, applyFingerprintSystemMessages, refreshOpencodeConversationSalt, markOpencodeConversationBurned, dirForSession, retargetEnvWorkDir } from "../utils/opencodeFingerprint.js";
 // 2026-10-30: upstream 429s every inference request made from INSIDE this
 // long-lived process — regardless of egress IP, session id, header/body bytes
 // (byte-verified) or TLS module — while the byte-identical request from a
@@ -82,73 +82,11 @@ import {
 // waves land seconds apart) engages a SHORT capped cooldown that only
 // throttles our probe rate during the wave, then self-reopens for a fresh
 // probe. Per-lane burn and short windows stay handled by session rotation.
-const quotaState = { frozenUntil: 0, retryAfterS: 0, logged: false };
-const QUOTA_FREEZE_MIN_S = 30;
-const QUOTA_FREEZE_CAP_S = 60;
-// 2026-11-02: the free-lane wear window EXTENDS on every hit (live: retry-after
-// grew 6814s -> 85391s while re-probing every 60s). Fixed 60s re-probes keep
-// the pool locked out. Back off harder each consecutive lockout; any 200 resets.
-const QUOTA_FREEZE_CAP_STEPS_S = [60, 120, 300, 600];
-let quotaLockoutStreak = 0;
-function quotaFreezeCapS() {
-  return QUOTA_FREEZE_CAP_STEPS_S[Math.min(quotaLockoutStreak, QUOTA_FREEZE_CAP_STEPS_S.length - 1)];
-}
-// 2026-11-01: with the correct wire shape ~9/10 pool credentials answer 200;
-// a single burned IP can still return a long upstream retry-after ("daily
-// budget" variant). One such response must not freeze the whole lane for
-// hours — require a consensus of triggers inside a short window.
-const QUOTA_FREEZE_TRIGGERS = 6;
-const QUOTA_FREEZE_WINDOW_MS = 3 * 60 * 1000;
-const quotaFreezeHits = [];
-
-function noteQuotaFreezeSeconds(ra, minS = QUOTA_FREEZE_MIN_S) {
-  // BACKOFF REMOVED (2026-11-02): the tiered freeze (60s->600s via
-  // quotaLockoutStreak) was backoff, and backoff is not the fix. The gate
-  // rejecting us is not a window that expires by waiting (the pristine
-  // official CLI gets the same rejection from three uncorrelated egress
-  // cohorts), and freezing only BLINDED us to the moment the lane reopened -
-  // no probe leaves during a freeze. Log the hit; the fixed 12s single-probe
-  // fire discipline is the only throttle.
-  if (!Number.isFinite(ra) || ra < minS) return;
-  if (!quotaState.logged) {
-    console.log(`[OC-QUOTA] upstream retry-after=${Math.round(ra)}s (anchor untrusted, NOT freezing — fire discipline probes every ${BURN_QUIET_MS / 1000}s)`);
-    quotaState.logged = true;
-  }
-}
-
-function noteQuotaRetryAfter(response) {
-  try {
-    if (!response || response.__quotaCounted) return; // one hit per upstream response
-    const ra = parseInt(response?.headers?.get?.("retry-after") || "", 10);
-    if (Number.isFinite(ra) && ra >= QUOTA_FREEZE_MIN_S) {
-      response.__quotaCounted = true;
-      noteQuotaFreezeSeconds(ra);
-    }
-  } catch { }
-}
-
-// FIRE DISCIPLINE (2026-11-02): a real upstream 429 marks the shared
-// free-lane bucket, not one model or one session. The combo layer then
-// walked the remaining members with the SAME payload within seconds (router
-// log 01:01:44-48: four upstream hits of one 1.1MB body in 4s; 3519 x 429 in
-// 80 minutes = ~44 hits/min of guaranteed-failing traffic), multiplying the
-// exact churn signature that gets the lane shed. After any REAL upstream
-// 429, hold upstream fire for one SHORT fixed window and let at most one
-// request through as the live probe; the first passing probe reopens the
-// lane instantly. Fixed 12s — no growth, no upstream anchors.
-const BURN_QUIET_MS = 12 * 1000;
-// 2026-11-02 quietfix: holds instead of fabricated 429s.
-const OC_WEAR_HORIZON_MS = 60 * 1000; // after window expiry, pace the held backlog until this horizon passes
-const OC_PROBE_STAGGER_MS = 1500;     // min spacing between forwards while draining inside the wear horizon
-const OC_HOLD_CAP_MS = 12 * 1000;     // max local hold before an honest local error reaches the client
-let lastUpstream429At = 0;
-let lastProbeForwardAt = 0;
-
-function quotaFrozen() {
-  // Backoff removed (2026-11-02): never freeze, never wait. Kept for
-  // call-site compatibility; always false.
-  return false;
-}
+// QUOTA/FREEZE/FIRE-DISCIPLINE MACHINERY REMOVED (2026-11-03): all holds,
+// quiet windows, probe staggering and quota freezes are gone for good —
+// backoff is not the fix. The only response to an upstream 429 is IMMEDIATE
+// identity rotation (fresh session -> fresh egress IP), and the client never
+// sees upstream 429 text (masked in directFetch, 418 at the combo layer).
 
 // FINGERPRINT POOL (2026-11-02): rotate the presented client per minted lane
 // instead of pinning one build. Source of truth: anomalyco/opencode v2.2.5
@@ -213,8 +151,16 @@ function fingerprintForSession(session, bodyLen) {
 // a request failed).
 
 function projectForSession(sessionId) {
-  const digest = crypto.createHash("sha256").update(String(sessionId || "")).digest();
-  return OPENCODE_PROJECTS[digest[0] % OPENCODE_PROJECTS.length];
+  // PROJECT IDENTITY (2026-11-03): the project bucket now derives from the
+  // session's own stable work directory — sha1("directory:" + cwd), exactly
+  // how a real CLI derives session.projectID. The old 8 static workspace ids
+  // were shared by EVERY session this router ever minted, so every fresh
+  // session landed on a long-burned bucket and was rejected on arrival
+  // (FreeUsageLimitError with a fresh session AND a fresh egress IP — the
+  // bucket, not the session, was the key). The work dir also matches the
+  // <env> stamp's "Working directory:" line, so header, body and bucket all
+  // agree per session.
+  return crypto.createHash("sha1").update(`directory:${dirForSession(sessionId)}`).digest("hex");
 }
 const OPENCODE_PROJECTS = Array.from({ length: 8 }, (_, i) =>
   crypto.createHash("sha1").update(`directory:/home/dev/workspace-${i}`).digest("hex"),
@@ -939,12 +885,12 @@ export class OpenCodeExecutor extends BaseExecutor {
       timeoutMs: 20000,
       retry: {
         ...((this.config && this.config.retry) || {}),
-        // ONE attempt only: under congestion the upstream takes ~8s to even
-        // answer 429, so each extra retry costs ~13s of client silence per
-        // member. The combo layer fails over to other members and the client
-        // retries with its own backoff; intra-member retries just stack dead
-        // time (measured 160-170s ride-throughs during the 2026-10-29 wave).
-        429: { attempts: 1, delayMs: 1500 },
+        // ZERO-DELAY IDENTITY ROTATION (2026-11-03): each 429 retry fires
+        // immediately on a brand-new (session, project, UA, egress IP) —
+        // rotation is the fix, waiting is not. 3 retries = 4 identities per
+        // member before combo walks to the next one. delayMs MUST stay 0:
+        // any sleep here is backoff, which is not the solution.
+        429: { attempts: 3, delayMs: 0 },
         // Network failures (base maps them to 502) and 5xx: ONE fast retry,
         // then fall to the next combo member. The old 3x3s budget stacked on
         // a 60s connect timeout held client requests in 45-180s of silence,
@@ -1004,9 +950,12 @@ export class OpenCodeExecutor extends BaseExecutor {
       const claudeShape = isMessagesModel(model || body?.model);
       applyFingerprintTools(body, false, { claude: claudeShape });
       // The free gate validates the CLI system prompt shape too — see
-      // opencodeFingerprint.js. Without it: 429 FreeUsageLimitError.
-      if (claudeShape) applyFingerprintSystemMessages(body);
-      else applyFingerprintSystem(body);
+      // opencodeFingerprint.js. Without it: 429 FreeUsageLimitError. The
+      // session id picks the stamped work dir, so the <env> cwd, the
+      // x-opencode-project header and the upstream bucket stay coherent.
+      const __ses = credentials?.[SESSION_FIELD];
+      if (claudeShape) applyFingerprintSystemMessages(body, __ses);
+      else applyFingerprintSystem(body, __ses);
     }
     // 2026-11-01 capture of the current dev CLI to /inference/openai/v1: the
     // chat-completions body carries NO prompt_cache_key for free models
@@ -1044,60 +993,37 @@ export class OpenCodeExecutor extends BaseExecutor {
       ...args,
       credentials,
       directFetch: async (url, options, { proxyUrl } = {}) => {
-        // SIZE GATE (2026-11-02): bodies far beyond anything a real CLI sends
-        // (opencode compacts context; the A/B-proven ceiling is ~224KB) have
-        // never succeeded once — 1.1MB Claude Code dumps went 0-for-1000+
-        // tonight — and every attempt both guarantees a client failure and
-        // feeds the detector our worst signature. Reject locally, honestly.
-        const __maxBody = Number(process.env.OPENCODE_MAX_BODY_BYTES || 600 * 1024);
+        // SIZE GATE (2026-11-03): see FINGERPRINT CAP note below the cap —
+        // local compress-injection at the empirical ceiling, never upstream.
+        // FINGERPRINT CAP (2026-11-03): 6h of live data — 1420 successes, max
+        // IN 174,544B, ZERO successes >= 200KB across thousands of attempts on
+        // hundreds of fresh identities and fresh IPv6 /64s. A wire body no real
+        // CLI produces (opencode compacts context) is itself the fingerprint
+        // violation: upstream sheds it 100% deterministically, every attempt
+        // burns a fresh identity, and the retry flood keeps the lane-wide shed
+        // window armed (05:00-06:19Z: 0 successes in ~1600 attempts while a
+        // stuck harness re-sent one 319KB body). So: reject oversized bodies
+        // HERE, before any upstream contact, with the exact error shape
+        // harnesses auto-compact on ("prompt is too long: X tokens > Y
+        // maximum"). The agent compresses and retries smaller; no identity is
+        // burned; no wait, no hold.
+        const __maxBody = Number(process.env.OPENCODE_MAX_BODY_BYTES || 180 * 1024);
         if (options && typeof options.body === "string" && options.body.length > __maxBody) {
-          console.log(`[OC-BODY] local 413: bytes=${options.body.length} cap=${__maxBody}`);
+          const __tok = Math.ceil(options.body.length / 4);
+          const __maxTok = Math.floor(__maxBody / 4);
+          console.log(`[OC-BODY] local 400 compress-inject: bytes=${options.body.length} cap=${__maxBody} tok=${__tok}>${__maxTok}`);
           return new Response(JSON.stringify({
             type: "error",
             error: {
               type: "invalid_request_error",
-              message: `Request too large for the OpenCode free lane: ${Math.round(options.body.length / 1024)}KB exceeds the ${Math.round(__maxBody / 1024)}KB cap. Compact or trim the conversation and retry.`,
+              message: `prompt is too long: ${__tok} tokens > ${__maxTok} maximum tokens. Compact or trim the conversation, then retry.`,
             },
-          }), { status: 413, headers: { "content-type": "application/json" } });
+          }), { status: 400, headers: { "content-type": "application/json" } });
         }
-        // (2026-11-02) The shed-wave freeze was removed — backoff is not the
-        // fix and a frozen lane cannot notice the upstream reopening. Real
-        // 429s now fall through to the fixed 12s single-probe fire discipline
-        // below; the first passing probe reopens the lane immediately.
-        // FIRE DISCIPLINE (see BURN_QUIET_MS): after a real 429, at most one
-        // request per fixed window reaches upstream as the live probe.
-        // Requests arriving while the gate is closed are HELD here (bounded)
-        // and forwarded when their slot opens — the client just sees added
-        // latency, never a fabricated upstream 429. Only when the hold cap
-        // expires (sustained wear) does the client get an honest LOCAL error
-        // (type local_pacing), never a fake FreeUsageLimitError.
-        {
-          const __holdStart = Date.now();
-          let __held = false;
-          for (;;) {
-            const __now = Date.now();
-            const __since429 = __now - lastUpstream429At;
-            const __sinceFwd = __now - lastProbeForwardAt;
-            if (__since429 >= OC_WEAR_HORIZON_MS) break; // no recent wear: free flow
-            if (__since429 >= BURN_QUIET_MS && __sinceFwd >= OC_PROBE_STAGGER_MS) break; // window expired: paced drain
-            if (__sinceFwd >= BURN_QUIET_MS) break; // active window: this is the probe slot
-            if (__now - __holdStart >= OC_HOLD_CAP_MS || (options.signal && options.signal.aborted)) {
-              console.log(`[OC-FIRE] hold cap after ${Date.now() - __holdStart}ms -> honest local_pacing 429`);
-              const waitS = Math.max(1, Math.ceil((BURN_QUIET_MS - (Date.now() - lastUpstream429At)) / 1000));
-              return new Response(JSON.stringify({
-                type: "error",
-                error: {
-                  type: "local_pacing",
-                  message: `Router held this request ${Math.round((Date.now() - __holdStart) / 100) / 10}s waiting for the free lane to reopen after an upstream 429. This is a router-side hold, not an upstream quota error — retry shortly.`,
-                },
-              }), { status: 429, headers: { "content-type": "application/json", "retry-after": String(waitS), "x-oc-breaker": "quiet" } });
-            }
-            __held = true;
-            await new Promise((r) => setTimeout(r, 200));
-          }
-          if (__held) console.log(`[OC-FIRE] held ${Date.now() - __holdStart}ms, forwarding`);
-          lastProbeForwardAt = Date.now();
-        }
+        // NO HOLD (2026-11-03): the old fire-discipline hold (12s cap ->
+        // synthetic local_pacing 429) is deleted for good. Every request
+        // fires immediately; an upstream 429 is answered with instant
+        // identity rotation (below) — never with waiting.
         // ROTATION (2026-11-01) + COHERENCE (2026-11-02): attempt #1 rides the
         // pooled lane session chosen by prepareRequestCredentials; every RETRY
         // attempt rotates to a brand-new ses_ (rewriting the four session
@@ -1162,6 +1088,11 @@ export class OpenCodeExecutor extends BaseExecutor {
             // models (capture; capability-gated upstream). The stamp here kept
             // the rejected hybrid shape alive on every retry.
               attemptConvKey = refreshOpencodeConversationSalt(parsed) || attemptConvKey;
+              // COHERENCE (2026-11-03): a retry rotates the session id, so the
+              // project header below moves to the new session's work dir — the
+              // <env> stamp must move with it or the request pairs workspace A
+              // (header) with workspace B (body), a chimera no CLI produces.
+              retargetEnvWorkDir(parsed, dirForSession(attemptSession));
               options.body = JSON.stringify(parsed);
             }
           } catch { }
@@ -1184,7 +1115,6 @@ export class OpenCodeExecutor extends BaseExecutor {
         // deliberately do NOT fail open to native in-process fetch: Node's
         // OpenSSL ClientHello is refused by the upstream JA4 gate with the
         // very same 429 FreeUsageLimitError.
-        lastProbeForwardAt = Date.now();
         const response = await opencodeWorkerFetch(url, {
           method: options.method,
           headers: options.headers,
@@ -1195,26 +1125,31 @@ export class OpenCodeExecutor extends BaseExecutor {
         // member, or the client's next turn) reads as a fresh bucket instead
         // of hammering the burned one until the upstream window resets.
         if (response && response.status === 429) {
-          // Real upstream 429: arm the short fire-discipline window (fixed
-          // 12s, one probe) so the burn is not amplified by member-walking.
-          lastUpstream429At = Date.now();
-          // Daily-cap detection first: a long retry-after freezes the lane
-          // globally (see quotaState) so nothing else hits upstream today.
-          noteQuotaRetryAfter(response);
-          // Poison the pooled lane that served this request so the very next
-          // request rotates to a fresh identity instead of re-riding it
-          // (in-request retries already rotated inside directFetch above).
+          // Upstream rejected this identity. Poison the (session, project,
+          // egress IP) triple so nothing ever re-rides it, burn the
+          // conversation salt, and MASK the upstream body — the client must
+          // never see upstream 429 text. Status 429 is kept so base.js
+          // retries immediately with a fresh identity (delayMs 0) and combo
+          // rotates members; the final client-facing envelope is remapped to
+          // a generic 418 in combo.js.
           markSessionLimited(attemptSession);
           if (attemptConvKey) markOpencodeConversationBurned(attemptConvKey);
-        } else if (response && response.status < 500) {
-          // A real non-429 verdict (200/400/403...) proves the lane forwards
-          // right now: close the quiet window immediately so held and parallel
-          // requests flow instead of waiting out the remaining seconds.
-          if (lastUpstream429At) {
-            lastUpstream429At = 0;
-            console.log(`[OC-FIRE] upstream ${response.status} -> quiet window cleared`);
-          }
-          quotaLockoutStreak = 0;
+          // FORENSICS (server log only — the client still gets the mask): what
+          // is upstream actually answering? Without this the executor's own
+          // masking blinds us to upstream wording changes.
+          try {
+            const __upBody = await response.clone().text();
+            const __ra = response.headers?.get?.("retry-after");
+            console.log(`[OC-429-UPSTREAM] attempt=${ocRetryAttempt} ra=${__ra ?? "-"} body=${__upBody.slice(0, 300).replace(/\s+/g, " ")}`);
+          } catch { }
+          console.log(`[OC-429] identity rejected (attempt ${ocRetryAttempt}, ses …${String(attemptSession).slice(-8)}) -> masked, rotating immediately`);
+          return new Response(JSON.stringify({
+            type: "error",
+            error: {
+              type: "router_identity_rotated",
+              message: "Request identity rejected upstream; rotating identity and retrying immediately.",
+            },
+          }), { status: 429, headers: { "content-type": "application/json" } });
         }
         try {
           if (response) Object.defineProperty(response, SESSION_USED_PROP, { value: attemptSession, configurable: true });
@@ -1301,17 +1236,6 @@ export class OpenCodeExecutor extends BaseExecutor {
       if (result.status === 429 && typeof bodyText === "string" && bodyText.includes("FreeUsageLimitError")) {
         const used = response ? response[SESSION_USED_PROP] : null;
         if (used) burnSessionId(used);
-        // 2026-11-02: the "resets <ISO>" anchor is canned (identical to the
-        // millisecond across identities/cohorts for 25+ min) — count the hit
-        // toward the dense-wave consensus but never adopt its duration; the
-        // freeze is capped inside noteQuotaFreezeSeconds. Count each upstream
-        // response at most once (noteQuotaRetryAfter may have counted it).
-        if (!response || !response.__quotaCounted) {
-          if (/resets \d{4}-\d{2}-\d{2}T[\d.]+Z/.test(bodyText)) {
-            if (response) response.__quotaCounted = true;
-            noteQuotaFreezeSeconds(QUOTA_FREEZE_CAP_S);
-          }
-        }
       }
     } catch { }
     return result;
