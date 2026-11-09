@@ -48,6 +48,7 @@ async function opencodeWorkerFetch(url, init = {}, { signal, timeoutMs = 20000, 
   });
 }
 import { initProxySessionStore, pinnedSessionForProxy, burnSessionId } from "../services/opencodeProxySessions.js";
+import { noteUpstream429 } from "../services/poolTier.js";
 import { ANTHROPIC_API_VERSION } from "../providers/shared.js";
 import {
   normalizeResponsesInput,
@@ -481,6 +482,164 @@ function mintSessionOnce(key, index) {
 // after ~150s of futile same-session retries). Fresh IDs are free - the CLI
 // model is one session per task anyway.
 const SESSION_FRESH = process.env.OPENCODE_SESSION_FRESH === "1" || process.env.OPENCODE_SESSION_FRESH === "true";
+
+// SESSION-LIFECYCLE COMPACT GATE (2026-11-04): replaces the flat 160KB body
+// cap. Evidence revision — the old premise "upstream sheds every wire body
+// >=175.5KB" was measured exclusively on MINTED identities (rotating fresh
+// sessions/probes, incl. the 05:00-06:19Z stuck-harness retry storm). Real
+// CLI sessions riding ONE coherent wire session passed IN 193,823-206,612
+// token prompts (~500-600KB wire) through this same lane on Nov 2 (journal
+// sessions ses_e6393d08*/ses_e621af31*/ses_e621e28b* et al.). What actually
+// correlates with burns: ~10-request BURSTS inside ~150s (2026-10-29 note:
+// 10-burst -> 4 pass, 6x FreeUsageLimitError) — NOT lifetime count (one
+// paced session logged 656 requests, peak IN 61,139, never burned) and NOT
+// absolute size. Policy per wire session (keyed on x-opencode-session):
+//   size          : NO fresh-start cap, NO growth-jump cap (v2 2026-11-04
+//                   deadlock fix). A compaction request re-sends a trimmed
+//                   copy of the whole conversation, so it is ALWAYS ~the size
+//                   that was just rejected: any size cap below the absolute
+//                   ceiling blocks the very request that would escape it.
+//                   Observed 08:22-08:26Z: Claude Code auto-compact ladder
+//                   61->31->17->10->6 MSG (170KB->107KB) rejected 16x at the
+//                   72KB fresh cap -> conversation unrecoverable; real-CLI
+//                   compact blocked too (2-MSG 104KB MINT, 07:29:48Z). Size
+//                   truth = upstream's own honest 400 + the absolute ceiling
+//                   (OPENCODE_MAX_BODY_BYTES). GROWTH/START_CAP survive only
+//                   inside the messaging cap reported in 400s.
+//   burst         : >= BURST_N requests inside BURST_WIN_MS AND body >
+//                   START_CAP -> force compact. BURST_N raised 12 -> 40: the
+//                   12/5min gate fired on a healthy 04:37Z session running
+//                   normal Claude Code cadence (11 req/90s, ALL 200s).
+//   budget        : >= BUDGET requests on one session AND body > START_CAP ->
+//                   force compact. Raised 64 -> 256 (656-req sessions are
+//                   real and never burned).
+//   grace         : ANY burst/budget 400 arms st.grace = rejected size; the
+//                   NEXT request <= grace passes ONCE (the compact attempt,
+//                   which can never be smaller than the cap that rejected it)
+//                   and is still counted. One-shot: consumed on use, re-armed
+//                   by the next rejection. No deadlock below the ceiling.
+//   v4 (2026-11-04, "no-walls"): EVERY size/reject logic below the ceiling is
+//                   GONE. Evidence 19:20-19:24Z: a healthy fast agent session
+//                   (44-55k tok, far under the ~206k edge) hit the 40/5min
+//                   burst 400 at reqs 40+ and the one-pass grace lost to the
+//                   +18B per-attempt body restamp (grace=X passes, restamped
+//                   X+18 > grace rejects, re-arm, repeat) -> pass/400
+//                   alternation -> CLI instant retry -> 103 x 400 in 10min.
+//                   A fast agent legitimately out-runs ANY burst cap; the
+//                   counter now only logs (burstDiag), never rejects.
+//   critical      : past OC_SESS_CRITICAL_TOK (default 150k tok ~ 428KB
+//                   post-HEADROOM) the executor INJECTS a compact hint into
+//                   body.system and FORWARDS — the agent is TOLD to compact
+//                   (it relays to the user), the request still runs. The
+//                   hint is wire-only, idempotent, and never injected on
+//                   grace passes (those are compaction attempts; a "go
+//                   compact" hint would corrupt the summarization).
+//   ceiling       : OC_SESS_CEILING_B (800KB) is the ONLY local 400 left —
+//                   the emergency wall for a post-HEADROOM body so large
+//                   that upstream would shed it deterministically and churn
+//                   identities. Grace covers its own compact retry, which
+//                   can never be smaller than the conversation. Upstream's
+//                   honest 400 remains the size truth below the ceiling.
+// The synthetic 400 keeps the exact upstream error shape the CLI
+// auto-compacts on; token numbers use the measured JSON density (~2.85
+// bytes/token, from 59,991 IN passing a 163,840B cap), not the old /4
+// heuristic that overstated by ~46%.
+const OC_SESS_START_CAP_B = Number(process.env.OC_SESS_START_CAP_B || 72 * 1024);
+const OC_SESS_GROWTH_B = Number(process.env.OC_SESS_GROWTH_B || 350 * 1024);
+const OC_SESS_CEILING_B = Number(process.env.OC_SESS_CEILING_B || 800 * 1024);
+const OC_SESS_CRITICAL_TOK = Number(process.env.OC_SESS_CRITICAL_TOK || 150 * 1000); // compact-HINT trigger: >=150k tok (~428KB post-HEADROOM)
+const OC_SESS_BUDGET = Number(process.env.OC_SESS_BUDGET || 256);
+const OC_SESS_BURST_N = Number(process.env.OC_SESS_BURST_N || 40);
+const OC_SESS_BURST_WIN_MS = Number(process.env.OC_SESS_BURST_WIN_MS || 300 * 1000);
+const OC_SESS_BT = 2.85; // measured bytes/token on this lane's JSON
+const ocSessState = new Map(); // sessionId -> {count, lastBytes, stamps[], grace}
+function ocSessGet(sid) {
+  if (ocSessState.size >= 5000) {
+    const cut = Date.now() - 6 * 3600 * 1000;
+    for (const [k, v] of ocSessState) {
+      if (!v.stamps.length || v.stamps[v.stamps.length - 1] < cut) ocSessState.delete(k);
+      if (ocSessState.size < 5000) break;
+    }
+  }
+  let st = ocSessState.get(sid);
+  if (!st) { st = { count: 0, lastBytes: 0, stamps: [], grace: 0, burstLogged: false }; ocSessState.set(sid, st); }
+  return st;
+}
+function ocSessAllow(sid, bodyLen) {
+  const st = ocSessGet(sid);
+  const now = Date.now();
+  while (st.stamps.length && now - st.stamps[0] > OC_SESS_BURST_WIN_MS) st.stamps.shift();
+  // v2: one-pass grace — the escape hatch for our own 400s (see policy note).
+  if (st.grace && bodyLen <= st.grace) {
+    return { ok: true, reason: null, cap: st.grace, tok: Math.ceil(st.grace / OC_SESS_BT), count: st.count, grace: true };
+  }
+  // v4: burst/budget are DIAGNOSTICS ONLY — log once at the crossing, never
+  // reject (see policy note v4 for the 19:20Z flood evidence).
+  let burstDiag = false;
+  if (OC_SESS_BURST_N > 0 && st.stamps.length >= OC_SESS_BURST_N && bodyLen > OC_SESS_START_CAP_B && !st.burstLogged) {
+    burstDiag = true;
+    st.burstLogged = true;
+  }
+  if (st.stamps.length < OC_SESS_BURST_N) st.burstLogged = false;
+  // v4: the ONLY local 400 left — the emergency ceiling.
+  let reason = null;
+  let reportCap = 0;
+  if (OC_SESS_CEILING_B > 0 && bodyLen > OC_SESS_CEILING_B) {
+    reason = "ceiling";
+    reportCap = OC_SESS_CEILING_B;
+  }
+  if (reason) st.grace = Math.max(st.grace || 0, bodyLen); // arm the compact escape
+  const critical = bodyLen >= OC_SESS_CRITICAL_TOK * OC_SESS_BT;
+  return { ok: !reason, reason, cap: reportCap, tok: Math.ceil(reportCap / OC_SESS_BT), count: st.count, grace: false, critical, burstDiag };
+}
+function ocSessRecord(sid, bodyLen, wasGrace) {
+  if (!sid) return;
+  const st = ocSessGet(sid);
+  st.count += 1;
+  st.lastBytes = bodyLen;
+  st.stamps.push(Date.now());
+  if (wasGrace) st.grace = 0; // one-shot consumed
+}
+function ocSessCompact400(bodyLen, cap, reason, count) {
+  const __tok = Math.ceil(bodyLen / OC_SESS_BT);
+  const __maxTok = Math.floor(cap / OC_SESS_BT);
+  console.log(`[OC-BODY] session-compact reason=${reason} bytes=${bodyLen} cap=${cap} tok=${__tok}>${__maxTok} reqs=${count}`);
+  return new Response(JSON.stringify({
+    type: "error",
+    error: {
+      type: "invalid_request_error",
+      message: `prompt is too long: ${__tok} tokens > ${__maxTok} maximum tokens. Compact or trim the conversation, then retry.`,
+    },
+  }), { status: 400, headers: { "content-type": "application/json", "x-router-local-400": "context-overflow", "x-router-compact-reason": reason } });
+}
+
+// v4: critical-mass compact HINT — injected into body.system, request still
+// forwarded. Wire-only: the CLI's own history never contains it, so the
+// includes() check is a per-retry-attempt idempotence guard (the gate re-runs
+// per upstream attempt and the body is re-stringified between attempts).
+// Defensive by design: any surprise shape forwards untouched.
+const OC_COMPACT_HINT = "[context-notice] This session is approaching the model's context capacity (~150k+ tokens). At the next natural stopping point, wrap up the current step and tell the user to run /compact (or continue in a fresh session with a short summary). Until then keep replies brief, avoid dumping large files, and do not start new exploratory subtasks.";
+function ocInjectCompactHint(bodyStr) {
+  try {
+    const body = JSON.parse(bodyStr);
+    if (!body || typeof body !== "object" || Array.isArray(body)) return null;
+    if (typeof body.system === "string") {
+      if (body.system.includes(OC_COMPACT_HINT)) return null; // already hinted
+      body.system = body.system + "\n\n" + OC_COMPACT_HINT;
+    } else if (Array.isArray(body.system)) {
+      const joined = body.system.map((b) => (b && typeof b.text === "string" ? b.text : "")).join("\n");
+      if (joined.includes(OC_COMPACT_HINT)) return null; // already hinted
+      body.system.push({ type: "text", text: OC_COMPACT_HINT });
+    } else if (body.system == null) {
+      body.system = OC_COMPACT_HINT;
+    } else {
+      return null;
+    }
+    return JSON.stringify(body);
+  } catch (_) {
+    return null;
+  }
+}
 
 function poolKeyFor(identity, hint) {
   if (!hint) return identity;
@@ -976,8 +1135,12 @@ export class OpenCodeExecutor extends BaseExecutor {
       ...args,
       credentials,
       directFetch: async (url, options, { proxyUrl } = {}) => {
-        // SIZE GATE (2026-11-03): see FINGERPRINT CAP note below the cap —
-        // local compress-injection at the empirical ceiling, never upstream.
+        // SIZE GATE (2026-11-03, SUPERSEDED 2026-11-04 by the session-lifecycle
+        // policy above — OC_SESS_*): the FINGERPRINT CAP evidence below was
+        // measured on MINTED identities only; real CLI sessions passed
+        // ~500-600KB wire bodies on Nov 2. The flat cap survives only as the
+        // absolute emergency ceiling inside the new gate; per-request decisions
+        // now follow session state (burst / budget / one-pass grace, v2).
         // FINGERPRINT CAP (2026-11-03): 6h of live data — 1420 successes, max
         // IN 174,544B, ZERO successes >= 200KB across thousands of attempts on
         // hundreds of fresh identities and fresh IPv6 /64s. A wire body no real
@@ -990,18 +1153,44 @@ export class OpenCodeExecutor extends BaseExecutor {
         // harnesses auto-compact on ("prompt is too long: X tokens > Y
         // maximum"). The agent compresses and retries smaller; no identity is
         // burned; no wait, no hold.
-        const __maxBody = Number(process.env.OPENCODE_MAX_BODY_BYTES || 180 * 1024);
-        if (options && typeof options.body === "string" && options.body.length > __maxBody) {
-          const __tok = Math.ceil(options.body.length / 4);
-          const __maxTok = Math.floor(__maxBody / 4);
-          console.log(`[OC-BODY] local 400 compress-inject: bytes=${options.body.length} cap=${__maxBody} tok=${__tok}>${__maxTok}`);
-          return new Response(JSON.stringify({
-            type: "error",
-            error: {
-              type: "invalid_request_error",
-              message: `prompt is too long: ${__tok} tokens > ${__maxTok} maximum tokens. Compact or trim the conversation, then retry.`,
-            },
-          }), { status: 400, headers: { "content-type": "application/json" } });
+        // FINGERPRINT CAP (updated 2026-11-04): pass-zone ceiling tightened.
+        // Evidence: Nov 1 A/B — dev cli-node UA sheds at >=~160KB (161KB->429
+        // while v1 UA passed 224KB). Nov 3 live: max observed success
+        // 174,544B, then 100% deterministic shed at 175,518B+ (370+ attempts
+        // on distinct fresh identities, zero passes). A wire body no real CLI
+        // produces (opencode compacts context) is itself the fingerprint
+        // violation: every attempt burns a fresh (session, project, egress)
+        // triple and feeds the retry storm. Default cap 160KB — inside the
+        // pass-zone for the dev UA across both observed boundaries — so
+        // oversized bodies get the LOCAL compress-inject 400 (the agent
+        // compacts and retries smaller) instead of a guaranteed upstream shed.
+        // v3: OPENCODE_MAX_BODY_BYTES hard limit deleted — HEADROOM lowers
+        // real size before this point; "critical" (in ocSessAllow) is the
+        // only size trigger left, and it instructs rather than walls off.
+        if (options && typeof options.body === "string") {
+          let __len = options.body.length;
+          const __sid = (options.headers && options.headers["x-opencode-session"]) || "";
+          if (__sid) {
+            const __pol = ocSessAllow(__sid, __len);
+            if (!__pol.ok) {
+              return ocSessCompact400(__len, __pol.cap, __pol.reason, __pol.count);
+            }
+            if (__pol.grace) console.log(`[OC-BODY] session-grace pass bytes=${__len} reqs=${__pol.count}`);
+            if (__pol.burstDiag) console.log(`[OC-BODY] session-burst diag reqs=${__pol.count} bytes=${__len} (log-only, forwarded)`);
+            // v4: critical mass -> TELL the agent to compact; never on a
+            // grace pass (that is a compaction attempt — do not corrupt it).
+            if (__pol.critical && !__pol.grace) {
+              const __hinted = ocInjectCompactHint(options.body);
+              if (__hinted) {
+                options.body = __hinted;
+                __len = options.body.length;
+                console.log(`[OC-BODY] session-critical hint injected bytes=${__len} tok=${Math.ceil(__len / OC_SESS_BT)} reqs=${__pol.count}`);
+              } else {
+                console.log(`[OC-BODY] session-critical hint skipped (already hinted or unparsable) bytes=${__len} reqs=${__pol.count}`);
+              }
+            }
+            ocSessRecord(__sid, __len, __pol.grace);
+          }
         }
         // NO HOLD (2026-11-03): the old fire-discipline hold (12s cap ->
         // synthetic local_pacing 429) is deleted for good. Every request
@@ -1119,6 +1308,9 @@ export class OpenCodeExecutor extends BaseExecutor {
           // rotates members; the final client-facing envelope is remapped to
           // a generic 418 in combo.js.
           markSessionLimited(attemptSession);
+          // Feed the pool-tier wave detector: sustained upstream 429s swap
+          // the whole lane family resi -> dc (and back) via poolTier.js.
+          noteUpstream429();
           if (attemptConvKey) markOpencodeConversationBurned(attemptConvKey);
           // FORENSICS (server log only — the client still gets the mask): what
           // is upstream actually answering? Without this the executor's own

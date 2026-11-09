@@ -1,5 +1,6 @@
 import { getProviderConnections, validateApiKey, updateProviderConnection, getSettings, getProxyPools } from "@/lib/localDb";
 import { resolveConnectionProxyConfig, pickProxyPoolId } from "@/lib/network/connectionProxy";
+import { currentPoolTier } from "open-sse/services/poolTier.js";
 import { formatRetryAfter, checkFallbackError, isModelLockActive, buildModelLockUpdate, getEarliestModelLockUntil } from "open-sse/services/accountFallback.js";
 import { MAX_RATE_LIMIT_COOLDOWN_MS } from "open-sse/config/errorConfig.js";
 import { resolveProviderId, FREE_PROVIDERS } from "@/shared/constants/providers.js";
@@ -51,7 +52,16 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
       let pickedId = override.proxyPoolId || null;
       if (strategy !== "none") {
         const allPools = await getProxyPools({ isActive: true });
-        const poolIds = allPools.filter(p => p.proxyUrl).map(p => p.id);
+        // 429-wave tier failover v2 (2026-11-05, cost policy): "dc" is the
+        // PRIMARY workhorse tier (residential egress is expensive); "resi"
+        // only serves while a 429 wave holds on dc, then traffic returns.
+        // Rows without a tier field ride the "dc" primary tier. If the
+        // active tier has no rows at all, fall back to every pool so the
+        // lane never starves.
+        const tier = currentPoolTier();
+        const tierPools = allPools.filter(p => p.proxyUrl && (p.tier || "dc") === tier);
+        const pickedPools = tierPools.length ? tierPools : allPools.filter(p => p.proxyUrl);
+        const poolIds = pickedPools.map(p => p.id);
         pickedId = pickProxyPoolId(poolIds, strategy, providerId);
       }
       const resolvedProxy = await resolveConnectionProxyConfig({ proxyPoolId: pickedId || "" });
