@@ -485,6 +485,7 @@ function markComboModelCooldown(comboName, modelStr, ms = COMBO_STORM_COOLDOWN_M
   let earliestRetryAfter = null;
   let lastStatus = null;
   let requestScopedResult = null;
+  let sawOpencode429 = false;
 
   // 429 storm cooldown: skip members whose quota just stormed out - unless
   // every member is cooling, in which case walk them all anyway (a slow
@@ -620,6 +621,19 @@ function markComboModelCooldown(comboName, modelStr, ms = COMBO_STORM_COOLDOWN_M
       // checkFallbackError() reports no account fallback here on purpose (a
       // request-scoped fault must not evict a healthy account from rotation).
       if (requestScoped) {
+        // CONTEXT-OVERFLOW SHORT-CIRCUIT (2026-11-04): the local size gate
+        // (executors/opencode.js) rejects an over-cap body with a synthesized
+        // 400 BEFORE any upstream contact, tagged
+        // x-router-local-400: context-overflow. Every member shares the
+        // translated body, so the outcome is deterministic — walking the
+        // remaining members just re-rejects the same bytes (01:07Z: five
+        // identical 400s in 15ms). Return the gate's 400 immediately; the
+        // agent compacts and retries smaller. Upstream-sourced 400s keep the
+        // walk: a member with a genuinely larger window can still serve.
+        if (result.status === 400 && /prompt is too long/i.test(errorText || "")) {
+          log.warn("COMBO", `Model ${modelStr}: context overflow (local gate, deterministic for every member) — returning 400 immediately`);
+          return result;
+        }
         log.warn("COMBO", `Model ${modelStr} rejected the request (${result.status}), trying next`, { status: result.status });
         lastError = errorText || String(result.status);
         if (!lastStatus) lastStatus = result.status;
@@ -637,7 +651,10 @@ function markComboModelCooldown(comboName, modelStr, ms = COMBO_STORM_COOLDOWN_M
       }
 
       // Quota-blocked member: remember the storm so upcoming requests skip it.
-      if (result.status === 429) markComboModelCooldown(comboName, modelStr);
+      if (result.status === 429) {
+        markComboModelCooldown(comboName, modelStr);
+        if (provider === "opencode") sawOpencode429 = true;
+      }
 
       // Fallback to next model
       lastError = errorText || String(result.status);
@@ -671,6 +688,18 @@ function markComboModelCooldown(comboName, modelStr, ms = COMBO_STORM_COOLDOWN_M
   const allDisabled = lastError && lastError.toLowerCase().includes("no credentials");
   const status = allDisabled ? 503 : (lastStatus || 503);
   const msg = lastError || "All combo models unavailable";
+
+  // FREE-LANE 429 MASKING (2026-11-03): the client must never see upstream
+  // 429 text. When the failure chain ended on an opencode free-lane 429,
+  // surface a generic 418 with no upstream wording and no retry-after
+  // (nothing waits — identities rotate per attempt).
+  if (status === 429 && sawOpencode429) {
+    log.warn("COMBO", "All models failed | free-lane 429 masked to client as generic 418");
+    return new Response(
+      JSON.stringify({ type: "error", error: { type: "free_lane_exhausted", message: "Free lane: every session identity across all members was rejected upstream for this request. Identities rotate per attempt with zero waiting — just retry the request." } }),
+      { status: 418, headers: { "Content-Type": "application/json" } }
+    );
+  }
 
   if (earliestRetryAfter) {
     const retryHuman = formatRetryAfter(earliestRetryAfter);

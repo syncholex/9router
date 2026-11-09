@@ -124,11 +124,31 @@ export async function opencodeTlsFetch(url, init = {}, { signal, timeoutMs = DEF
       method: init.method || "GET",
       headers: init.headers,
       redirect: "follow",
-      signal: signal || AbortSignal.timeout(timeoutMs),
     };
     if (init.body !== undefined) opts.body = init.body;
     if (proxyUrl) opts.proxy = proxyUrl;
-    return fetch(url, opts);
+    // HEADERS-ONLY DEADLINE (2026-11-04): timeoutMs bounds the wait for
+    // response HEADERS, not the body. The old `AbortSignal.timeout(timeoutMs)`
+    // armed an abort over the whole request and amputated every streaming
+    // body at timeoutMs (measured 01:07Z: pulse-alpha reasoning stream cut at
+    // exactly 20.0s -> combo judged "empty (no-content)" and burned a second
+    // member; glm's committed answer was truncated at exactly 20.0s too).
+    // Shape now: an AbortController cleared the moment headers arrive; the
+    // body then runs under the caller's signal and the parent watchdog
+    // (timeoutMs + 150s). One child process per attempt, so the abort
+    // listener's lifetime is the process lifetime.
+    const ac = new AbortController();
+    if (signal?.aborted) ac.abort(signal.reason);
+    else if (signal) signal.addEventListener("abort", () => ac.abort(signal.reason), { once: true });
+    const headersTimer = setTimeout(
+      () => ac.abort(new Error(`oc: response-headers deadline ${timeoutMs}ms`)),
+      timeoutMs
+    );
+    try {
+      return await fetch(url, { ...opts, signal: ac.signal });
+    } finally {
+      clearTimeout(headersTimer);
+    }
   }
 
   let session;
@@ -140,16 +160,34 @@ export async function opencodeTlsFetch(url, init = {}, { signal, timeoutMs = DEF
     );
   }
 
+  // HEADERS-ONLY DEADLINE (2026-11-04): see the Bun path above. wreq's
+  // `timeout` spans connect..body-finished (reqwest semantics), so
+  // `timeout: timeoutMs` cut streaming bodies at timeoutMs as well. Shape
+  // now: the abort controller fires only while headers are outstanding and
+  // is cleared the moment they arrive; `timeout` becomes the whole-request
+  // backstop matching the parent watchdog (timeoutMs + 150s).
+  const ac = new AbortController();
+  if (signal?.aborted) ac.abort(signal.reason);
+  else if (signal) signal.addEventListener("abort", () => ac.abort(signal.reason), { once: true });
+  const headersTimer = setTimeout(
+    () => ac.abort(new Error(`oc: response-headers deadline ${timeoutMs}ms`)),
+    timeoutMs
+  );
   const options = {
     method: init.method || "GET",
     headers: init.headers,
     redirect: "follow",
-    timeout: timeoutMs,
+    timeout: timeoutMs + 150000,
+    signal: ac.signal,
   };
   if (init.body !== undefined) options.body = init.body;
-  if (signal) options.signal = signal;
 
-  const res = await session.fetch(url, options);
+  let res;
+  try {
+    res = await session.fetch(url, options);
+  } finally {
+    clearTimeout(headersTimer);
+  }
   const headers = {};
   res.headers?.forEach?.((value, key) => {
     headers[key] = value;
