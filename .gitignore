@@ -102,3 +102,8 @@ graphify-out/*
 start-dev-silent.cjs
 debug.log
 .scratch/
+
+# local backup snapshots and probe scripts (do not commit)
+*.bak-*
+/*.cjs
+/*.py
