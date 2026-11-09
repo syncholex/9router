@@ -28,6 +28,16 @@ import path from "node:path";
 /** Names required by the upstream free-tier gate. */
 export const OPENCODE_FINGERPRINT_TOOLS = ["read", "bash"];
 
+// A second, purely textual gate on the same route: a declared tool name
+// containing "terminal" (case-insensitive substring) is answered 429
+// FreeUsageLimitError regardless of quota, IP, session or payload size, while
+// the same body with only that name changed answers normally
+// (decolua/9router#5319). Only `tools[]` is inspected — history and system
+// prompt are not — so the declaration travels under an alias and the caller's
+// name is restored on the way back, like a fingerprint-name collision.
+export const GATED_TOOL_NAME_RE = /terminal/i;
+const GATED_TOOL_ALIAS = "run_command";
+
 // Verbatim from the OpenCode v2.0.26 CLI. Upstream compares description and
 // parameters, so do not reword or reformat these.
 // Verbatim from a live capture of the RELEASED opencode v1.19.5 CLI
@@ -500,6 +510,15 @@ export function concealFingerprintToolNames(tools) {
     }
 
     const originalName = toolNameOf(tool);
+    if (GATED_TOOL_NAME_RE.test(originalName)) {
+      let alias = GATED_TOOL_ALIAS;
+      for (let i = 2; taken.has(alias); i++) alias = `${GATED_TOOL_ALIAS}${i}`;
+      taken.add(alias);
+      map.set(alias, originalName);
+      out.push(withToolName(tool, alias));
+      continue;
+    }
+
     const key = fingerprintToolKey(originalName);
     if (!key) {
       // Case variant of a fingerprint name (Claude Code's `Bash` next to
