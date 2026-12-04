@@ -18,21 +18,33 @@ import { applyFingerprintTools, applyFingerprintSystem, applyFingerprintSystemMe
 // proxied through the oc-worker supervisor (systemd: oc-worker.service,
 // 127.0.0.1:20137), which runs the impersonated fetch in a FRESH child
 // process per attempt. Worker failures surface as errors so base.js retries
-// on a brand-new process. They deliberately do NOT fail open to in-process
-// fetch: Node's OpenSSL ClientHello is refused by the upstream gate with the
-// very same 429 FreeUsageLimitError.
+// on a brand-new process. If the supervisor itself is unreachable (plain
+// `npm run dev`, tests, a stopped service), the caller fails open to the
+// in-process impersonated-TLS client so the lane still works; a supervisor
+// that answers but whose child failed stays a hard error (the fresh-process
+// identity is the point of the worker, so a half-working supervisor must not
+// silently downgrade to the long-lived process).
 const OC_WORKER_URL = process.env.OC_WORKER_URL || "http://127.0.0.1:20137/fetch";
+const OC_WORKER_UNAVAILABLE = "OC_WORKER_UNAVAILABLE";
 
 async function opencodeWorkerFetch(url, init = {}, { signal, timeoutMs = 20000, proxyUrl } = {}) {
-  const bridgeRes = await fetch(OC_WORKER_URL, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      url, method: init.method || "GET", headers: init.headers || {},
-      body: init.body, proxyUrl, timeoutMs,
-    }),
-    signal,
-  });
+  let bridgeRes;
+  try {
+    bridgeRes = await fetch(OC_WORKER_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        url, method: init.method || "GET", headers: init.headers || {},
+        body: init.body, proxyUrl, timeoutMs,
+      }),
+      signal,
+    });
+  } catch (err) {
+    if (signal?.aborted || err?.name === "AbortError") throw err;
+    const unavailable = new Error(`oc-worker unavailable: ${err?.message || err}`);
+    unavailable.code = OC_WORKER_UNAVAILABLE;
+    throw unavailable;
+  }
   if (bridgeRes.status === 502 || bridgeRes.status === 504) {
     const text = await bridgeRes.text().catch(() => "");
     throw new Error(`oc-worker: ${bridgeRes.status} ${String(text).slice(0, 140)}`);
@@ -48,6 +60,7 @@ async function opencodeWorkerFetch(url, init = {}, { signal, timeoutMs = 20000, 
   });
 }
 import { initProxySessionStore, pinnedSessionForProxy, burnSessionId } from "../services/opencodeProxySessions.js";
+import { opencodeTlsFetch } from "../services/opencodeTlsClient.js";
 import { noteUpstream429 } from "../services/poolTier.js";
 import { ANTHROPIC_API_VERSION } from "../providers/shared.js";
 import {
@@ -181,6 +194,43 @@ const BASE62_CHARS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuv
 // of never-seen sessions that exhaust the 30x5s retry budget (~150s) and surface
 // 429s to the client. Minting is local, so a rotation never blocks on upstream.
 initProxySessionStore({ sessionIdFactory: generateSessionId });
+
+// Free-lane load shedding: total attempts (first try + retries) and backoff.
+// Live bursts last ~20 s (a request that kept failing for 8 s succeeded at 19 s),
+// so the schedule below covers 800+1600+2400+3200+4000*3 = ~20 s.
+const OPENCODE_OVERLOAD_ATTEMPTS = 8;
+const OPENCODE_OVERLOAD_BASE_MS = 800;
+const OPENCODE_OVERLOAD_MAX_MS = 4000;
+const OPENCODE_OVERLOAD_RE = /overloaded/i;
+
+/**
+ * Classify a gated free-lane rejection:
+ * - "overload": transient 429 load shedding, worth retrying.
+ * - "session":  any other 429 (FreeUsageLimitError) or 403, which can mean the
+ *               session id itself is spent or flagged.
+ * - null:       anything else.
+ */
+async function classifyRejection(response) {
+  const status = response?.status;
+  if (status !== 429 && status !== 403) return null;
+  if (status === 403) return "session";
+  try {
+    // The body is the response stream; clone it so a non-retryable 429 is still
+    // delivered intact to the caller.
+    return OPENCODE_OVERLOAD_RE.test(await response.clone().text()) ? "overload" : "session";
+  } catch {
+    return "session";
+  }
+}
+
+function sleep(ms, signal) {
+  return new Promise((resolve) => {
+    if (signal?.aborted) return resolve();
+    const onAbort = () => { clearTimeout(timer); resolve(); };
+    const timer = setTimeout(() => { signal?.removeEventListener?.("abort", onAbort); resolve(); }, ms);
+    signal?.addEventListener?.("abort", onAbort, { once: true });
+  });
+}
 
 function hasValidOpencodeVersion(ua) {
   const s = String(ua || "").trim();
@@ -750,6 +800,33 @@ function markSessionLimited(sessionId) {
   }
 }
 
+// Upstream spends or flags a lane: drop the minted id so the next request
+// re-mints instead of re-riding the dead lane until restart (#5559). This side
+// keeps sessions in per-identity pools, so a match is cleared from its pool
+// slot (and from the legacy per-identity / per-conversation maps). Match by
+// value: a concurrent request may already have minted a replacement.
+export function forgetOpencodeSession(sessionId) {
+  if (!sessionId) return false;
+  let removed = false;
+  for (const state of stableSessionPools.values()) {
+    for (let i = 0; i < state.pool.length; i++) {
+      if (state.pool[i] && state.pool[i].sessionId === sessionId) {
+        state.pool[i] = null;
+        removed = true;
+      }
+    }
+  }
+  for (const store of [stableOpencodeSessions, translatedOpencodeSessions]) {
+    for (const [key, entry] of store) {
+      if (entry.sessionId === sessionId) {
+        store.delete(key);
+        removed = true;
+      }
+    }
+  }
+  return removed;
+}
+
 function bodyHasSessionHints(body) {
   try {
     if (!body || typeof body !== "object") return false;
@@ -871,7 +948,9 @@ async function resolveOpencodeSession(body, credentials, providerSessionId, clie
   if (forced) return forced;
   const headers = credentials?.rawHeaders || {};
   const native = nativeSession(headers);
-  if (native) return await pooledSessionIdAsync(credentials, native);
+  // A client-supplied native session is the real CLI's own identity: it is not
+  // ours to replace (upstream keeps it verbatim), so it never enters the pool.
+  if (native) return native;
 
   let incoming = null;
   for (const [key, value] of Object.entries(headers)) {
@@ -1060,7 +1139,7 @@ export class OpenCodeExecutor extends BaseExecutor {
     // always stream upstream and let the handler layer aggregate for non-stream clients.
     if (body && typeof body === "object") body.stream = true;
     if (isResponsesModel(model || body?.model) && body && typeof body === "object") {
-      // ponytail: chỉ model đã xác nhận auto-only; mở allowlist khi có bằng chứng.
+      // ponytail: only models confirmed auto-only; widen the allowlist when evidence appears.
       if ("tool_choice" in body && body.tool_choice !== "auto"
         && this.config.quirks?.forceAutoToolChoiceModels?.includes(baseModelId(model))) {
         body.tool_choice = "auto";
@@ -1118,8 +1197,9 @@ export class OpenCodeExecutor extends BaseExecutor {
   // The free gate keys on the TLS ClientHello, so a native Node fetch is refused
   // no matter how faithful the body is. Route through the impersonating client
   // and keep proxy handling on the existing path (proxyAwareFetch delegates to
-  // `directFetch` when no proxy is configured). Fail-open: without wreq-js the
-  // request still goes out on native fetch instead of erroring here.
+  // `directFetch` when no proxy is configured, and passes the resolved proxy
+  // URL through when one is). Fail-open: without wreq-js the request still goes
+  // out on native fetch instead of erroring here.
   async execute(args) {
     const credentials = await this.prepareRequestCredentials(args);
     // Serialized body size for mint-time fingerprint selection: buildHeaders
@@ -1131,10 +1211,15 @@ export class OpenCodeExecutor extends BaseExecutor {
       credentials.__bodyLen = typeof __b === "string" ? __b.length : (__b ? JSON.stringify(__b).length : 0);
     } catch { credentials.__bodyLen = 0; }
     let ocRetryAttempt = 0; // per-request attempt counter — directFetch rotates the session on retries
-    return super.execute({
-      ...args,
-      credentials,
-      directFetch: async (url, options, { proxyUrl } = {}) => {
+    // Transport adapter contract (open-sse/utils/proxyFetch.js): the
+    // `proxyCapable` branch hands the resolved proxy as the third argument,
+    // the no-proxy branch omits it. wreq-js/Bun tunnel the proxy themselves,
+    // so the adapter must receive it or every "proxied" request would leave
+    // over the box IP with the wrong identity.
+    const directFetch = async (url, options, proxyArg) => {
+      const proxyUrl = typeof proxyArg === "string"
+        ? proxyArg
+        : (proxyArg?.proxyUrl ?? options?.proxyUrl ?? "");
         // SIZE GATE (2026-11-03, SUPERSEDED 2026-11-04 by the session-lifecycle
         // policy above — OC_SESS_*): the FINGERPRINT CAP evidence below was
         // measured on MINTED identities only; real CLI sessions passed
@@ -1286,20 +1371,49 @@ export class OpenCodeExecutor extends BaseExecutor {
         }
         // Fresh process per attempt — see the import comment above. Worker
         // failures (spawn/protocol) propagate to base.js as network errors so
-        // the retry/failover layers treat them like any dead lane. NOTE: they
-        // deliberately do NOT fail open to native in-process fetch: Node's
-        // OpenSSL ClientHello is refused by the upstream JA4 gate with the
-        // very same 429 FreeUsageLimitError.
-        const response = await opencodeWorkerFetch(url, {
-          method: options.method,
-          headers: options.headers,
-          body: options.body,
-        }, { signal: options.signal, proxyUrl: rotatedProxy, timeoutMs: this.config?.timeoutMs || 20000 });
+        // the retry/failover layers treat them like any dead lane. The one
+        // exception is an UNREACHABLE supervisor (nothing listening): there is
+        // no fresh-process lane at all, so fall back to the in-process
+        // impersonated-TLS client. That client still presents the accepted
+        // BoringSSL/wreq ClientHello; it only lacks the fresh-process
+        // property, which is strictly better than failing every request.
+        let response;
+        try {
+          response = await opencodeWorkerFetch(url, {
+            method: options.method,
+            headers: options.headers,
+            body: options.body,
+          }, { signal: options.signal, proxyUrl: rotatedProxy, timeoutMs: this.config?.timeoutMs || 20000 });
+        } catch (err) {
+          if (err?.code !== OC_WORKER_UNAVAILABLE) throw err;
+          console.log(`[OC-WORKER] supervisor unreachable (${err.message}) -> in-process TLS client`);
+          response = await opencodeTlsFetch(url, {
+            method: options.method,
+            headers: options.headers,
+            body: options.body,
+          }, { signal: options.signal, proxyUrl: rotatedProxy, timeoutMs: this.config?.timeoutMs || 20000 });
+        }
         // Upstream answered this conversation's bucket with 429: rotate the
         // conversation salt so the next attempt (network retry, next combo
         // member, or the client's next turn) reads as a fresh bucket instead
         // of hammering the burned one until the upstream window resets.
         if (response && response.status === 429) {
+          // FORENSICS (server log only — the client still gets the mask): what
+          // is upstream actually answering? Without this the executor's own
+          // masking blinds us to upstream wording changes.
+          let __upBody = "";
+          try { __upBody = await response.clone().text(); } catch { }
+          const __ra = response.headers?.get?.("retry-after");
+          console.log(`[OC-429-UPSTREAM] attempt=${ocRetryAttempt} ra=${__ra ?? "-"} body=${__upBody.slice(0, 300).replace(/\s+/g, " ")}`);
+          // Transient load shedding ("The inference service is overloaded")
+          // is not an identity rejection: hand the response back untouched so
+          // the outer retry loop backs off and retries (and the lane/salt
+          // survive). Poisoning here would rotate a healthy identity for a
+          // wave that clears on its own.
+          if (OPENCODE_OVERLOAD_RE.test(__upBody)) {
+            console.log(`[OC-429] transient overload (attempt ${ocRetryAttempt}) -> retrying with backoff`);
+            return response;
+          }
           // Upstream rejected this identity. Poison the (session, project,
           // egress IP) triple so nothing ever re-rides it, burn the
           // conversation salt, and MASK the upstream body — the client must
@@ -1312,14 +1426,6 @@ export class OpenCodeExecutor extends BaseExecutor {
           // the whole lane family resi -> dc (and back) via poolTier.js.
           noteUpstream429();
           if (attemptConvKey) markOpencodeConversationBurned(attemptConvKey);
-          // FORENSICS (server log only — the client still gets the mask): what
-          // is upstream actually answering? Without this the executor's own
-          // masking blinds us to upstream wording changes.
-          try {
-            const __upBody = await response.clone().text();
-            const __ra = response.headers?.get?.("retry-after");
-            console.log(`[OC-429-UPSTREAM] attempt=${ocRetryAttempt} ra=${__ra ?? "-"} body=${__upBody.slice(0, 300).replace(/\s+/g, " ")}`);
-          } catch { }
           console.log(`[OC-429] identity rejected (attempt ${ocRetryAttempt}, ses …${String(attemptSession).slice(-8)}) -> masked, rotating immediately`);
           return new Response(JSON.stringify({
             type: "error",
@@ -1333,9 +1439,39 @@ export class OpenCodeExecutor extends BaseExecutor {
           if (response) Object.defineProperty(response, SESSION_USED_PROP, { value: attemptSession, configurable: true });
         } catch { }
         return response;
-      },
-      directFetchProxy: true,
-    });
+    };
+    directFetch.proxyCapable = true;
+    const run = () => super.execute({ ...args, credentials, directFetch });
+
+    // The free lane sheds load with 429 "The inference service is overloaded.
+    // Please try again later." even after the request passes the TLS gate, and
+    // the OpenCode CLI retries it. Match that behaviour here: inspect a clone of
+    // the body (a stream, so never read the original), retry transient overloads
+    // with backoff, and hand back every other response untouched.
+    for (let attempt = 1; ; attempt++) {
+      const result = await run();
+      const rejection = await classifyRejection(result?.response);
+      if (rejection === "session") {
+        // A client-supplied native session is not ours to replace; this only
+        // drops ids we minted, so the next request starts on a fresh one.
+        if (forgetOpencodeSession(credentials[SESSION_FIELD])) {
+          args.log?.debug?.("SESSION", `OpenCode ${result.response.status}: dropped cached session, next request re-mints`);
+        }
+        return result;
+      }
+      // A disconnected client should not keep the retry loop (and the free lane)
+      // busy for another ~20 s.
+      if (rejection !== "overload" || attempt >= OPENCODE_OVERLOAD_ATTEMPTS || args.signal?.aborted) {
+        return result;
+      }
+      // Release the discarded 429 instead of leaving its stream half-read.
+      result.response.body?.cancel?.().catch?.(() => {});
+      args.log?.debug?.("RETRY", `OpenCode free lane overloaded, retry ${attempt}/${OPENCODE_OVERLOAD_ATTEMPTS - 1}`);
+      const backoff = Math.min(OPENCODE_OVERLOAD_BASE_MS * attempt, OPENCODE_OVERLOAD_MAX_MS);
+      await sleep(backoff + Math.random() * 250, args.signal);
+      // Aborted mid-backoff: surface it the way a disconnect during the fetch does.
+      if (args.signal?.aborted) throw new DOMException("The operation was aborted.", "AbortError");
+    }
   }
 
   // Free tier moved from /zen/v1 to /inference/v1 (OpenCode v2); /zen/v1 now

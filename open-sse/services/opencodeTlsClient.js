@@ -53,10 +53,13 @@ const IS_BUN_RUNTIME = typeof globalThis.Bun !== "undefined";
 // proxyUrl — every "proxied" request went out direct from the box IP, which is
 // why egress rotation had no effect on the wire. wreq-js takes the proxy at
 // SESSION level (CreateSessionOptions.proxy), so cache one session per proxy
-// URL. The worker child is a fresh process per attempt, so a per-attempt proxy
-// still gets its own session; non-worker callers (proxyUrl undefined) keep the
-// original single direct session.
-const sessionPromises = new Map(); // proxyUrl("" = direct) -> Promise<Session>
+// URL. A wreq-js session pins its proxy at creation ("Session proxy cannot be
+// changed after creation"), so a proxy switch must hand out a fresh session
+// instead of silently reusing the old tunnel. The key "" is the no-proxy
+// (direct) session; the worker child is a fresh process per attempt, so a
+// per-attempt proxy still gets its own session.
+const sessionsByProxy = new Map();
+const SESSIONS_MAX = 8;
 
 export class OpencodeTlsUnavailableError extends Error {
   constructor(message) {
@@ -65,49 +68,73 @@ export class OpencodeTlsUnavailableError extends Error {
   }
 }
 
-async function loadSession(proxyUrl) {
-  const key = String(proxyUrl || "");
-  let p = sessionPromises.get(key);
-  if (!p) {
-    p = (async () => {
-      const wreq = await loadRuntimeDep("wreq-js");
-      if (typeof wreq.createSession !== "function") {
-        throw new Error("wreq-js runtime is missing createSession");
-      }
-      const sessionOptions = {
-        // BUN-MATCHING EMULATION (2026-11-04 peet.ws tuning): h1-only ALPN (the
-        // CLI speaks HTTP/1.1, not h2), OCSP stapling + SCT (Bun sends both),
-        // no GREASE curve (Bun sends none), Bun's exact curve order. Residual,
-        // unfixable in rustls: sigalg 0807 rejected by wreq -> ja4 ext-hash
-        // differs. This path only runs under Node; the Bun runtime path above
-        // is byte-exact.
-        emulation: {
-          tlsOptions: {
-            cipherList: OPENCODE_CIPHER_LIST,
-            alpnProtocols: ["HTTP1"],
-            enableOcspStapling: true,
-            enableSignedCertTimestamps: true,
-            greaseEnabled: false,
-            curvesList: "X25519MLKEM768:X25519:P-256:P-384",
-          },
-        },
-      };
-      if (key) sessionOptions.proxy = key;
-      return wreq.createSession(sessionOptions);
-    })().catch((error) => {
-      sessionPromises.delete(key);
-      throw error;
-    });
-    sessionPromises.set(key, p);
+function normalizeProxyKey(proxyUrl) {
+  const raw = typeof proxyUrl === "string" ? proxyUrl.trim() : "";
+  if (!raw) return "";
+  try {
+    // Credentials are part of the identity (auth context isolates pools), but
+    // must never surface in logs or error text. Keep only scheme://host:port.
+    const parsed = new URL(raw);
+    return `${parsed.protocol}//${parsed.hostname}${parsed.port ? `:${parsed.port}` : ""}`;
+  } catch {
+    return raw; // unverifiable — treat the raw string as its own key
   }
-  return p;
 }
 
-/** Drop cached sessions so the next call builds fresh ones. */
+async function buildSession(proxyUrl) {
+  const wreq = await loadRuntimeDep("wreq-js");
+  if (typeof wreq.createSession !== "function") {
+    throw new Error("wreq-js runtime is missing createSession");
+  }
+  const session = await wreq.createSession({
+    // BUN-MATCHING EMULATION (2026-11-04 peet.ws tuning): h1-only ALPN (the
+    // CLI speaks HTTP/1.1, not h2), OCSP stapling + SCT (Bun sends both),
+    // no GREASE curve (Bun sends none), Bun's exact curve order. Residual,
+    // unfixable in rustls: sigalg 0807 rejected by wreq -> ja4 ext-hash
+    // differs. This path only runs under Node; the Bun runtime path is
+    // byte-exact.
+    emulation: {
+      tlsOptions: {
+        cipherList: OPENCODE_CIPHER_LIST,
+        alpnProtocols: ["HTTP1"],
+        enableOcspStapling: true,
+        enableSignedCertTimestamps: true,
+        greaseEnabled: false,
+        curvesList: "X25519MLKEM768:X25519:P-256:P-384",
+      },
+    },
+    // wreq-js natively tunnels http/https/socks5 proxies at the transport
+    // layer, so the impersonated TLS handshake still happens through the
+    // proxy — not next to it.
+    ...(proxyUrl ? { proxy: proxyUrl } : {}),
+  });
+  return Object.assign(session, { __proxyKey: normalizeProxyKey(proxyUrl) });
+}
+
+async function loadSession(proxyUrl = "") {
+  const key = normalizeProxyKey(proxyUrl);
+  if (!sessionsByProxy.has(key)) {
+    if (sessionsByProxy.size >= SESSIONS_MAX) {
+      // Evict oldest: a rotated-out pool identity should not hold connections.
+      const oldestKey = sessionsByProxy.keys().next().value;
+      const oldest = sessionsByProxy.get(oldestKey);
+      sessionsByProxy.delete(oldestKey);
+      oldest?.then?.((session) => session.close?.()).catch(() => {});
+    }
+    const promise = buildSession(proxyUrl).catch((error) => {
+      sessionsByProxy.delete(key);
+      throw error;
+    });
+    sessionsByProxy.set(key, promise);
+  }
+  return sessionsByProxy.get(key);
+}
+
+/** Drop the cached session(s) so the next call builds a fresh one. */
 export function resetOpencodeTlsSession() {
-  const pending = [...sessionPromises.values()];
-  sessionPromises.clear();
-  pending.forEach((p) => p.then((session) => session.close?.()).catch(() => {}));
+  const pending = [...sessionsByProxy.values()];
+  sessionsByProxy.clear();
+  for (const promise of pending) promise?.then?.((session) => session.close?.()).catch(() => {});
 }
 
 /**
@@ -116,8 +143,12 @@ export function resetOpencodeTlsSession() {
  *
  * Streaming is preserved: the response body is handed over as the live
  * ReadableStream, never buffered.
+ *
+ * `proxyUrl` routes the whole connection (TCP + impersonated TLS) through the
+ * selected proxy. wreq-js owns the transport, so no undici dispatcher is
+ * involved. Omit it for the direct path.
  */
-export async function opencodeTlsFetch(url, init = {}, { signal, timeoutMs = DEFAULT_TIMEOUT_MS, proxyUrl } = {}) {
+export async function opencodeTlsFetch(url, init = {}, { signal, timeoutMs = DEFAULT_TIMEOUT_MS, proxyUrl = "" } = {}) {
   // BUN-NATIVE FAST PATH: native fetch = the exact CLI fingerprint on the wire.
   if (IS_BUN_RUNTIME) {
     const opts = {
@@ -192,7 +223,11 @@ export async function opencodeTlsFetch(url, init = {}, { signal, timeoutMs = DEF
   res.headers?.forEach?.((value, key) => {
     headers[key] = value;
   });
+  // Transport-level proof, not selection-level: this is only set after the
+  // session that actually holds the proxy tunnel returned a response. The
+  // value never carries credentials (normalizeProxyKey strips them).
+  if (proxyUrl) headers["x-9r-proxy-via"] = session.__proxyKey || "wreq-js-proxy";
   return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
 }
 
-export const __test__ = { OPENCODE_CIPHER_LIST };
+export const __test__ = { OPENCODE_CIPHER_LIST, normalizeProxyKey, sessionsByProxy };
