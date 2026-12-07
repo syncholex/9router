@@ -116,7 +116,7 @@ const DOWNSTREAM_UA = Symbol("opencode.downstreamUa");
 // dev CLI presents exactly one identity on the wire. Fabricated versions
 // ("stable/2.2.5" was never released) are non-compliant by construction.
 const OPENCODE_FINGERPRINTS = [
-  { ua: "opencode/dev/0.0.0-dev-202610272228/cli-node", client: "cli-node", bigSafe: true },
+  { ua: "opencode/latest/2.2.0/cli", client: "cli", bigSafe: true },
 ];
 const BIG_BODY_BYTES = 130 * 1024;
 const sessionFingerprints = new Map();
